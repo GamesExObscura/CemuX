@@ -24,6 +24,10 @@
 #include "Cafe/OS/libs/nfc/nfc.h"
 #include "Cafe/OS/libs/nn_nfp/nn_nfp.h"
 #ifdef CEMUX_ALLY_AMIIBO
+#include "LinkNfcDemand.h"
+#include "LinkNfcWrite.h"
+#endif
+#ifdef CEMUX_ALLY_AMIIBO
 #include "LinkAmiibo.h"
 #include "Cafe/OS/libs/proc_ui/proc_ui.h"
 #include "Cafe/OS/libs/nsyshid/Dimensions.h"
@@ -546,6 +550,7 @@ wxString MainWindow::GetInitialWindowTitle()
 void MainWindow::OnClose(wxCloseEvent& event)
 {
 	cemuLog_log(LogType::Force, "Shutdown: window close entered");
+	doubleshot::desktop::UnregisterApplication(0);
 	if (m_debugger_window)
 	{
 		m_debugger_window->CleanupForDestroy();
@@ -804,9 +809,12 @@ void MainWindow::OnFileMenu(wxCommandEvent& event)
 		GetWxGuiConfigHandle().Save();
 	}
 #ifdef CEMUX_PRIVATE_DOUBLE_SHOT_SETUP
-	else if (menuId == MAINFRAME_MENU_ID_FILE_DOUBLE_SHOT && !CafeSystem::IsTitleRunning())
+	else if (menuId == MAINFRAME_MENU_ID_FILE_DOUBLE_SHOT)
 	{
-		DoubleShotSetup::Open(this);
+		if (!CafeSystem::IsTitleRunning())
+			DoubleShotSetup::Open(this);
+		else if (doubleshot::desktop::Enabled(0))
+			DoubleShotSetup::PairGamePad(this);
 	}
 #endif
 }
@@ -975,7 +983,7 @@ void MainWindow::TogglePadView()
 
 		m_padView->Bind(wxEVT_CLOSE_WINDOW, &MainWindow::OnPadClose, this);
 
-		m_padView->Show(!coreinit::NativeHomeSession::IsHelperStartup());
+		m_padView->Show(!coreinit::NativeHomeSession::IsHelperStartup() && !coreinit::NativeHomeSession::UsesPhysicalGamePad());
 
 #if ( BOOST_OS_LINUX || BOOST_OS_BSD ) && HAS_WAYLAND
 		if (wxWlIsWaylandWindow(m_padView))
@@ -1481,7 +1489,7 @@ void MainWindow::LoadSettings()
 	{
 		this->SetSize({ config.window_size.x, config.window_size.y });
 
-		if (config.window_maximized)
+		if (config.window_maximized && !coreinit::NativeHomeSession::IsHelperStartup())
 			this->Maximize();
 	}
 
@@ -1945,6 +1953,12 @@ void MainWindow::OnMouseWheel(wxMouseEvent& event)
 
 void MainWindow::SetFullScreen(bool state)
 {
+	// Prepared HOME/manual helpers must remain hidden until ShowApplet places
+	// their active surfaces. Inherited fullscreen otherwise exposes parked applets.
+	if (coreinit::NativeHomeSession::IsHelperStartup()) {
+		cemuLog_log(LogType::Force,"HOME window policy: suppressed inherited fullscreen for background helper");
+		return;
+	}
 	// only update config entry if we dont't have launch parameters
 	if (!LaunchSettings::FullscreenEnabled().has_value())
 	{
@@ -2119,6 +2133,19 @@ namespace
 		const bool remove = request.tag.empty();
 		const auto slot = static_cast<uint8>(request.slot);
 		std::function<bool(std::span<const uint8>)> writer;
+#ifdef CEMUX_ALLY_AMIIBO
+		if (request.family==Family::Amiibo) {
+			if (request.physical_generation) {
+				if (const auto token=gamepad::link_nfc_write::HostMailbox.Mount(request.physical_generation,request.tag))
+					writer=[token](std::span<const uint8> bytes){
+						const auto error=gamepad::link_nfc_write::SaveResult(token,bytes);
+						cemuLog_log(LogType::Force,"physical amiibo write result: error=0x{:04x} verified={}",error,!error);
+						return !error;
+					};
+				else cemuLog_log(LogType::Force,"physical amiibo placement: writable session unavailable");
+			} else gamepad::link_nfc_write::HostMailbox.Unmount();
+		}
+#endif
 		if (request.id)
 		{
 			if (!HostInbox.Arm(request)) return Result::NotReady;
@@ -2131,7 +2158,7 @@ namespace
 		case Family::Amiibo:
 		{
 			uint32 error = 0;
-			if (nnNfp_touchNfcTagFromBytes(request.tag, {}, &error, std::move(writer)))
+			if (nnNfp_touchNfcTagFromBytes(request.tag, {}, &error, std::move(writer), request.physical_generation))
 				return Result::Scanned;
 			return error == NFC_TOUCH_TAG_ERROR_INVALID_FILE_FORMAT ? Result::Invalid : Result::NotReady;
 		}
@@ -2202,6 +2229,16 @@ void MainWindow::OnTimer(wxTimerEvent& event)
 		std::free(value); return std::clamp(delay, 1000UL, 120000UL);
 	}();
 	static bool probeIssued = false;
+	static bool stopReloadProbe = false;
+	static auto stopReloadStarted = std::chrono::steady_clock::now();
+	if (stopReloadProbe && m_game_launched && g_isGPUInitFinished.load() &&
+		std::chrono::steady_clock::now() - stopReloadStarted >= std::chrono::seconds(12))
+	{
+		stopReloadProbe = false;
+		cemuLog_log(LogType::Force,"Stop game probe: replacement title ran; closing owned fixture");
+		auto* command = new wxCommandEvent(wxEVT_MENU, MAINFRAME_MENU_ID_FILE_EXIT);
+		wxQueueEvent(this, command);
+	}
 	if (!probeIssued && (probeMode == "exit" || probeMode == "stop") &&
 		((m_game_launched && g_isGPUInitFinished.load()) || (!m_game_launched && probeMode == "stop")) &&
 		std::chrono::steady_clock::now() - probeStarted >= std::chrono::milliseconds(probeDelay)) {
@@ -2209,8 +2246,20 @@ void MainWindow::OnTimer(wxTimerEvent& event)
 		cemuLog_log(LogType::Force, "Shutdown probe: invoking {}", probeMode);
 		if (probeMode == "stop" && m_game_launched) CallAfter([this] { StopGame(false); });
 		else {
+			// An opt-in fixture exercises selecting the next title in the actual
+			// Stop Game replacement, using the normal game-launch event path.
+			const auto* reload=std::getenv("DOUBLE_SHOT_STOP_RELOAD_CHECK");
+			if(probeMode=="stop" && reload && *reload && !LaunchSettings::GetLoadFile() &&
+			   !LaunchSettings::GetLoadTitleID() && fs::is_regular_file(fs::u8path(reload)))
+			{
+				stopReloadProbe=true;stopReloadStarted=std::chrono::steady_clock::now();
+				cemuLog_log(LogType::Force,"Stop game probe: launching next title in replacement process");
+				RequestLaunchGame(fs::u8path(reload),wxLaunchGameEvent::INITIATED_BY::COMMAND_LINE);
+			}
+			else {
 			auto* command = new wxCommandEvent(wxEVT_MENU, MAINFRAME_MENU_ID_FILE_EXIT);
 			wxQueueEvent(this, command);
+			}
 		}
 		return;
 	}
@@ -2228,6 +2277,10 @@ void MainWindow::OnTimer(wxTimerEvent& event)
 	}
 #endif
 	using namespace gamepad::link_amiibo;
+
+#ifdef CEMUX_ALLY_AMIIBO
+	if (!CafeSystem::IsTitleRunning()) gamepad::link_nfc::HostDemand.Stop();
+#endif
 	if (auto scan = HostInbox.Take())
 	{
 		Result result = Result::NotReady;
@@ -2555,8 +2608,10 @@ void MainWindow::RecreateMenu()
 	m_fileMenu->Append(MAINFRAME_MENU_ID_FILE_CAFE_AU_LAIT, _("Import Wii U System (Cafe au Lait)..."),
 		_("Download your console system/account files into a separate Cemu setup."));
 #ifdef CEMUX_PRIVATE_DOUBLE_SHOT_SETUP
-	m_fileMenu->Append(MAINFRAME_MENU_ID_FILE_DOUBLE_SHOT, _("Set up Double Shot..."))
-		->Enable(!m_game_launched && !m_stop_requested && !CafeSystem::IsTitleRunning());
+	auto* doubleShotMenu = new wxMenu();
+	doubleShotMenu->Append(MAINFRAME_MENU_ID_FILE_DOUBLE_SHOT, _("Set up/Pair..."))
+		->Enable(!m_stop_requested && ((!m_game_launched && !CafeSystem::IsTitleRunning()) || doubleshot::desktop::Enabled(0)));
+	m_fileMenu->AppendSubMenu(doubleShotMenu, _("Double Shot"));
 #endif
 	m_fileMenu->AppendSeparator();
 

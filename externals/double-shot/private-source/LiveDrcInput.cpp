@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "LiveDrcInput.h"
 #include "LinkButtons.h"
+#include "LinkInputState.h"
 #include "Session.h"
 #include "bridge_wire.h"
 #include <algorithm>
@@ -29,6 +30,7 @@ Session session;
 Stats stats;
 gp_decoder decoder{};
 std::uint64_t generation{}, sequence{};
+std::uint64_t received_us{};
 std::uint32_t token{}, hold{};
 unsigned legs{}, motor_bits{};
 std::array<std::uint8_t,15> motor{};
@@ -127,6 +129,7 @@ bool Report(std::uint64_t elapsed_us,bool hold_for_disconnect) {
 bool RemoteReport(std::span<const std::uint8_t> raw) {
     std::scoped_lock guard(mutex);
     if (!remote_input || !live || !session.AcceptInput(generation,raw,Session::Clock::now())) return false;
+    received_us=std::chrono::duration_cast<std::chrono::microseconds>(Session::Clock::now().time_since_epoch()).count();
     ++sequence; ++stats.reports;
     return true;
 }
@@ -148,9 +151,11 @@ static std::optional<Sample> ReadSample(bool remote_only) {
     Sample out;
     out.generation=snapshot.generation;
     out.sequence=sequence;
+    out.received_us=received_us;
     ++stats.guest_reads;
     if (const auto& input=snapshot.input) {
         out.valid=true;
+        out.physical=remote_input && link_state::Present(input->raw) && (input->raw[119]&4);
         out.hold=input->buttons & 0xfffcu; // Never inject HOME/SYNC in this private test.
         if (remote_only) out.link_buttons=link_buttons::Read(input->raw.data());
         if (input->extra_buttons&0x80u) out.hold|=0x00040000u;
@@ -194,6 +199,13 @@ bool RemoteAttached() {
     if (!enabled) return false;
     std::scoped_lock guard(mutex);
     return enabled && remote_input && live;
+}
+bool PhysicalRemoteAttached() {
+    if (!enabled) return false;
+    std::scoped_lock guard(mutex);
+    if (!enabled || !remote_input || !live) return false;
+    const auto snapshot=session.Read(Session::Clock::now(),std::chrono::milliseconds(120));
+    return snapshot.input && link_state::Present(snapshot.input->raw) && (snapshot.input->raw[119]&4);
 }
 void SetRemoteRumble(bool on) {
     std::scoped_lock guard(mutex);

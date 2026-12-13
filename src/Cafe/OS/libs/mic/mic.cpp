@@ -112,6 +112,7 @@ void mic_feedSamples(uint32 drcIndex, sint16* sampleData, sint32 numSamples)
 
 void micExport_MICInit(PPCInterpreter_t* hCPU)
 {
+	std::unique_lock lock(g_audioInputMutex);
 	debug_printf("MICInit(%d,%d,0x%08x,0x%08x)\n", hCPU->gpr[3], hCPU->gpr[4], hCPU->gpr[5], hCPU->gpr[6]);
 	uint32 drcIndex = hCPU->gpr[3];
 	if( drcIndex > 1 || (drcIndex == 0 && mic_isConnected(drcIndex) == false) )
@@ -149,10 +150,13 @@ void micExport_MICInit(PPCInterpreter_t* hCPU)
 	memory_writeU32(hCPU->gpr[6], 0); // no error
 	osLib_returnFromFunction(hCPU, (drcIndex==0)?MIC_HANDLE_DRC0:MIC_HANDLE_DRC1); // success
 
+#ifdef CEMUX_PRIVATE_DRC_PROFILE_MIC
+	if (gamepad::link_mic::PhysicalMode.load()) return;
+#endif
+
 	auto& config = GetConfig();
 	const auto audio_api = IAudioInputAPI::Cubeb; // change this if more input apis get implemented
 
-	std::unique_lock lock(g_audioInputMutex);
 	if (!g_inputAudio)
 	{
 		IAudioInputAPI::DeviceDescriptionPtr device_description;
@@ -183,6 +187,7 @@ void micExport_MICInit(PPCInterpreter_t* hCPU)
 void micExport_MICOpen(PPCInterpreter_t* hCPU)
 {
 	debug_printf("MICOpen(%d)\n", hCPU->gpr[3]);
+	std::unique_lock lock(g_audioInputMutex);
 	uint32 micHandle = hCPU->gpr[3];
 	if( micHandle != MIC_HANDLE_DRC0 && micHandle != MIC_HANDLE_DRC1 )
 	{
@@ -210,18 +215,26 @@ void micExport_MICOpen(PPCInterpreter_t* hCPU)
 	}
 	// success
 	MICStatus.drc[drcIndex].isOpen = true;
+#ifdef CEMUX_PRIVATE_DRC_PROFILE_MIC
+	if (drcIndex==0 && gamepad::link_mic::PhysicalMode.load()) gamepad::link_mic::HostBuffer.Request();
+#endif
 #ifdef CEMUX_ALLY_CLEAN_MIC
 	++gamepad::link_mic::GuestOpen;
 #endif
 	osLib_returnFromFunction(hCPU, (uint32)MIC_RESULT::SUCCESS);
 
-	std::shared_lock lock(g_audioInputMutex);
 	if(g_inputAudio)
+	{
+#ifdef CEMUX_PRIVATE_DRC_PROFILE_MIC
+		if(gamepad::link_mic::PhysicalMode.load()) g_inputAudio->Stop(); else
+#endif
 		g_inputAudio->Play();
+	}
 }
 
 void micExport_MICClose(PPCInterpreter_t* hCPU)
 {
+	std::unique_lock lock(g_audioInputMutex);
 	// debug_printf("MICClose(%d)\n", hCPU->gpr[3]);
 	uint32 micHandle = hCPU->gpr[3];
 	if( micHandle != MIC_HANDLE_DRC0 && micHandle != MIC_HANDLE_DRC1 )
@@ -243,15 +256,32 @@ void micExport_MICClose(PPCInterpreter_t* hCPU)
 	}
 	// success
 	MICStatus.drc[drcIndex].isOpen = false;
+#ifdef CEMUX_PRIVATE_DRC_PROFILE_MIC
+	if(drcIndex==0 && gamepad::link_mic::PhysicalMode.load()) gamepad::link_mic::HostBuffer.Stop();
+#endif
 	osLib_returnFromFunction(hCPU, (uint32)MIC_RESULT::SUCCESS);
 
-	std::shared_lock lock(g_audioInputMutex);
 	if (g_inputAudio)
 		g_inputAudio->Stop();
 }
 
+#ifdef CEMUX_PRIVATE_DRC_PROFILE_MIC
+void micExport_MICUninit(PPCInterpreter_t* hCPU)
+{
+	const uint32 index=hCPU->gpr[3];
+	if(index>1){osLib_returnFromFunction(hCPU,(uint32)MIC_RESULT::BAD_PARAM);return;}
+	std::unique_lock lock(g_audioInputMutex);
+	if(!MICStatus.drc[index].isInited){osLib_returnFromFunction(hCPU,(uint32)MIC_RESULT::NOT_INITIALIZED);return;}
+	if(index==0)gamepad::link_mic::HostBuffer.Stop();
+	if(g_inputAudio)g_inputAudio->Stop();
+	MICStatus.drc[index]={};
+	osLib_returnFromFunction(hCPU,(uint32)MIC_RESULT::SUCCESS);
+}
+#endif
+
 void micExport_MICGetStatus(PPCInterpreter_t* hCPU)
 {
+	std::shared_lock lock(g_audioInputMutex);
 	debug_printf("MICGetStatus(%d,0x%08x)\n", hCPU->gpr[3], hCPU->gpr[4]);
 	uint32 micHandle = hCPU->gpr[3];
 	if( micHandle != MIC_HANDLE_DRC0 && micHandle != MIC_HANDLE_DRC1 )
@@ -266,6 +296,9 @@ void micExport_MICGetStatus(PPCInterpreter_t* hCPU)
 		return;
 	}
 	micStatus_t* micStatus = (micStatus_t*)memory_getPointerFromVirtualOffset(hCPU->gpr[4]);
+#ifdef CEMUX_PRIVATE_DRC_PROFILE_MIC
+	if(drcIndex==0 && MICStatus.drc[0].isOpen && gamepad::link_mic::PhysicalMode.load()) gamepad::link_mic::HostBuffer.Request();
+#endif
 	MIC_STATUS_FLAGS micFlags = MIC_STATUS_FLAGS::FORMAT_PCM16;
 	if( mic_isConnected(drcIndex) )
 		micFlags |= MIC_STATUS_FLAGS::IS_CONNECTED;
@@ -279,6 +312,7 @@ void micExport_MICGetStatus(PPCInterpreter_t* hCPU)
 
 void micExport_MICGetState(PPCInterpreter_t* hCPU)
 {
+	std::shared_lock lock(g_audioInputMutex);
 	// debug_printf("MICGetState(%d,%d,0x%08x)\n", hCPU->gpr[3], hCPU->gpr[4], hCPU->gpr[5]);
 	// parameters:
 	// r3	uint32		micHandle
@@ -338,6 +372,7 @@ void micExport_MICGetState(PPCInterpreter_t* hCPU)
 
 void micExport_MICSetState(PPCInterpreter_t* hCPU)
 {
+	std::unique_lock lock(g_audioInputMutex);
 	uint32 micHandle = hCPU->gpr[3];
 	if( micHandle != MIC_HANDLE_DRC0 && micHandle != MIC_HANDLE_DRC1 )
 	{
@@ -373,6 +408,7 @@ void micExport_MICSetState(PPCInterpreter_t* hCPU)
 
 void micExport_MICSetDataConsumed(PPCInterpreter_t* hCPU)
 {
+	std::unique_lock lock(g_audioInputMutex);
 	// debug_printf("MICSetDataConsumed(%d,%d)\n", hCPU->gpr[3], hCPU->gpr[4]);
 	// parameters:
 	// r3	uint32		micHandle
@@ -431,27 +467,28 @@ void mic_updateDevicePlayState(bool isPlaying)
 
 void mic_updateOnAXFrame()
 {
+	std::shared_lock lock(g_audioInputMutex);
 	sint32 drcIndex = 0;
 	if( mic_isActive(0) == false ) 
 	{
 		drcIndex = 1;
 		if (mic_isActive(1) == false) 
 		{
-			std::shared_lock lock(g_audioInputMutex);
 			mic_updateDevicePlayState(false);
 			return;
 		}
 	}
 
-	std::shared_lock lock(g_audioInputMutex);
 	#ifdef CEMUX_PRIVATE_DRC_PROFILE_MIC
 	if (drcIndex == 0)
 	{
 		sint16 remote[MIC_SAMPLES_PER_3MS_32KHZ]{};
-		if (gamepad::link_mic::HostBuffer.Read(remote))
+		const bool received=gamepad::link_mic::HostBuffer.Read(remote);
+		if (received || gamepad::link_mic::PhysicalMode.load())
 		{
 #ifdef CEMUX_ALLY_CLEAN_MIC
-			gamepad::link_mic::GuestFed.fetch_add(1,std::memory_order_relaxed);
+			if(received)gamepad::link_mic::GuestFed.fetch_add(1,std::memory_order_relaxed);
+			else ++gamepad::link_mic::PhysicalZeroFill;
 			if (std::ranges::any_of(remote, [](sint16 sample) { return sample != 0; }))
 				gamepad::link_mic::GuestNonzero.fetch_add(1,std::memory_order_relaxed);
 #endif
@@ -501,6 +538,11 @@ namespace mic
 
 		void RPLMapped() override
 		{
+#ifdef CEMUX_PRIVATE_DRC_PROFILE_MIC
+			gamepad::link_mic::HostBuffer.Stop();
+			MICStatus.drc[0]={};MICStatus.drc[1]={};
+			osLib_addFunction("mic", "MICUninit", micExport_MICUninit);
+#endif
 			osLib_addFunction("mic", "MICInit", micExport_MICInit);
 			osLib_addFunction("mic", "MICOpen", micExport_MICOpen);
 			osLib_addFunction("mic", "MICClose", micExport_MICClose);

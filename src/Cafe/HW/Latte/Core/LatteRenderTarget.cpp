@@ -1229,7 +1229,11 @@ void LatteRenderTarget_itHLECopyColorBufferToScanBuffer(MPTR colorBufferPtr, uin
 	bool showDRC = swkbd_hasKeyboardInputHook() == false && (isDRCPrimary ^ altScreenRequested);
 
 #ifdef CEMUX_PRIVATE_DRC_CAPTURE
-	if (renderTarget & RENDER_TARGET_DRC)
+	if(renderTarget & RENDER_TARGET_TV)PrivateDrcCapture::ObserveTv();
+	// Test-only TV readback uses the same native capture path, without OS capture
+	// or changing the title's own scanout. Normal sessions always capture DRC.
+	static const bool privateVisualTvCheck = std::getenv("DOUBLE_SHOT_VISUAL_TV_CAPTURE") != nullptr;
+	if (renderTarget & (privateVisualTvCheck ? RENDER_TARGET_TV : RENDER_TARGET_DRC))
 		PrivateDrcCapture::Observe(presentationView, false);
 #endif
 	if ((renderTarget & RENDER_TARGET_DRC) && g_renderer->IsPadWindowActive())

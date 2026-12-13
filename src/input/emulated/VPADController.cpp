@@ -12,6 +12,7 @@
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "Cafe/CafeSystem.h"
 #include "config/ActiveSettings.h"
+#include <fstream>
 #ifdef CEMUX_PRIVATE_DRC_PROFILE
 #include "LiveDrcInput.h"
 #include "LinkButtons.h"
@@ -249,6 +250,15 @@ namespace
 				stream.write(reinterpret_cast<const char*>(data.data()), data.size());
 				return std::nullopt;
 			});
+		}
+		// Private native rendering investigations can navigate a precise track
+		// without desktop input or changing any persisted controller mappings.
+		if (const auto* inputPath = std::getenv("CEMU_COMPAT_AUTOTEST_INPUT_FILE"))
+		{
+			std::ifstream file(inputPath);std::string command;file>>command;
+			status.hold = command=="A"?VPAD_A:command=="B"?VPAD_B:command=="X"?VPAD_X:command=="PLUS"?VPAD_PLUS:command=="DOWN"?VPAD_DOWN:
+				command=="UP"?VPAD_UP:command=="LEFT"?VPAD_LEFT:command=="RIGHT"?VPAD_RIGHT:0;
+			syntheticTrigger = status.hold;
 		}
 		return syntheticTrigger;
 	}

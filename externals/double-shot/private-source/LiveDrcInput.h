@@ -14,7 +14,8 @@ struct Sample {
     std::array<float,4> sticks{};
     std::array<float,3> acceleration{}, gyro{};
     std::array<float,2> touch{};
-    bool valid{}, touching{};
+	bool valid{}, touching{}, physical{};
+	std::uint64_t received_us{};
 };
 
 // Private, in-memory simulated backend. No OS input injection or device access.
@@ -28,6 +29,7 @@ bool Release();
 std::optional<Sample> Read();
 std::optional<Sample> ReadRemote();
 bool RemoteAttached();
+bool PhysicalRemoteAttached();
 void SetRemoteRumble(bool on);
 bool Motor(const std::uint8_t* pattern, unsigned bits);
 bool MotorOn();

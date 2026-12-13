@@ -2,6 +2,7 @@
 
 #include <math.h>
 #include <cmath>
+#include <algorithm>
 #include "util/math/quaternion.h"
 
 class MahonySensorFusion
@@ -14,12 +15,14 @@ public:
 	}
 
 	// gx, gy, gz are in radians/sec
-	void updateIMU(float deltaTime, float gx, float gy, float gz, float ax, float ay, float az)
+	void updateIMU(float deltaTime, float gx, float gy, float gz, float ax, float ay, float az, bool calibrateGyro = true)
 	{
 		Vector3f av(ax, ay, az);
 		Vector3f gv(gx, gy, gz);
 		if (deltaTime > 0.2f)
 			deltaTime = 0.2f; // dont let stutter mess up the internal state
+		if (calibrateGyro)
+		{
 		updateGyroBias(gx, gy, gz);
 		gv.x -= m_gyroBias[0];
 		gv.y -= m_gyroBias[1];
@@ -32,6 +35,7 @@ public:
 			gv.y = 0.0f;
 		if (fabs(gv.z) < 0.015f)
 			gv.z = 0.0f;
+		}
 
 		// cemuLog_logDebug(LogType::Force, "[IMU Quat] time {:7.4} | {:7.2} {:7.2} {:7.2} {:7.2} | gyro( - bias) {:7.4} {:7.4} {:7.4} | acc {:7.2} {:7.2} {:7.2} | GyroBias {:7.4} {:7.4} {:7.4}", deltaTime, m_imuQ.x, m_imuQ.y, m_imuQ.z, m_imuQ.w, gv.x, gv.y, gv.z, ax, ay, az, m_gyroBias[0], m_gyroBias[1], m_gyroBias[2]);
 
@@ -48,6 +52,20 @@ public:
 		m_imuQ += (m_imuQ * Quaternionf(0.0f, gv.x, gv.y, gv.z));
 		m_imuQ.NormalizeXYZW();
 		updateOrientationAngles();
+	}
+
+	// Physical GamePad reports have already had stationary bias removed by the
+	// receiver. Start from their measured gravity instead of easing from a guessed pose.
+	void alignToGravity(float ax, float ay, float az)
+	{
+		const float length = std::sqrt(ax*ax + ay*ay + az*az);
+		if (length < 0.5f || length > 1.5f) return;
+		ax /= length; ay /= length; az /= length;
+		const float w = std::sqrt(std::max(0.0f, (1.0f + az) * 0.5f));
+		if (w > 0.0001f) m_imuQ.Assign(w, ay/(2*w), -ax/(2*w), 0.0f);
+		else m_imuQ.Assign(0.0f, 1.0f, 0.0f, 0.0f);
+		m_imuQ.NormalizeXYZW();
+		calcOrientation();
 	}
 
 	float getRollRadians()

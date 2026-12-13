@@ -19,6 +19,7 @@
 #include "wxgui/MainWindow.h"
 #include "wxgui/helpers/wxHelpers.h"
 #include "input/InputManager.h"
+#include "Cafe/OS/libs/coreinit/HomeSession.h"
 
 #if BOOST_OS_LINUX || BOOST_OS_MACOS || BOOST_OS_BSD
 #include "resource/embedded/resources.h"
@@ -46,7 +47,7 @@ PadViewFrame::PadViewFrame(wxFrame* parent)
 	else
 		SetClientSize(wxSize(854, 480));
 
-	if (g_window_info.pad_maximized)
+	if (g_window_info.pad_maximized && !coreinit::NativeHomeSession::IsHelperStartup() && !coreinit::NativeHomeSession::UsesPhysicalGamePad())
 		Maximize();
 
 	Bind(wxEVT_SIZE, &PadViewFrame::OnSizeEvent, this);

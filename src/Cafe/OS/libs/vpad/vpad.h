@@ -89,4 +89,10 @@ static_assert(sizeof(VPADStatus) == 0xAC);
 namespace vpad
 {
 	COSModule* GetModule();
+#ifdef CEMUX_PRIVATE_DRC_CAPTURE
+	COSModule* GetIrdaModule();
+	COSModule* GetVpadbaseModule();
+	bool PrivateIrEnabled();
+	bool PreparePrivateIrExport(std::string_view module,std::string_view name);
+#endif
 }

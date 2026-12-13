@@ -1,4 +1,8 @@
 #include "Cafe/OS/common/OSCommon.h"
+#ifdef CEMUX_PRIVATE_DRC_CAPTURE
+#include "LinkNfcDemand.h"
+#include "LinkNfcWrite.h"
+#endif
 #include "Cafe/HW/Espresso/PPCCallback.h"
 #include "Cafe/OS/libs/nn_common.h"
 #include "nn_nfp.h"
@@ -9,6 +13,7 @@
 #include "Cafe/CafeSystem.h"
 #include "Cafe/TitleList/TitleList.h"
 #include "Cafe/OS/libs/sysapp/sysapp.h"
+#include "util/crypto/crc32.h"
 
 namespace coreinit
 {
@@ -193,6 +198,7 @@ struct
 	NfpWriteback remoteWriter;
 	std::vector<uint8> remoteBytes;
 	bool hasInvalidHMAC;
+	uint32 physicalTagGeneration;
 	uint32 amiiboTouchTime;
 	AmiiboRawNFCData amiiboNFCData; // raw data
 	AmiiboInternal amiiboInternal; // decrypted internal format
@@ -200,6 +206,10 @@ struct
 }nfp_data = { 0 };
 
 bool nnNfp_writeCurrentAmiibo();
+#ifdef CEMUX_PRIVATE_DRC_CAPTURE
+static void nnNfp_unloadAmiiboLocked();
+static void nnNfp_signalDeactivateEventLocked();
+#endif
 
 static bool nnNfpIsSystemSettingsTitle()
 {
@@ -247,7 +257,11 @@ void nnNfpExport_Initialize(PPCInterpreter_t* hCPU)
 	debug_printf("Nfp Initialize()\n");
 	std::lock_guard lock(g_nfpMutex);
 	nfp_data.nfpIsInitialized = true;
+	nfp_data.physicalTagGeneration=0;
 	nfp_data.isDetecting = false;
+#ifdef CEMUX_PRIVATE_DRC_CAPTURE
+	gamepad::link_nfc::HostDemand.Stop();
+#endif
 	nfp_data.isMounted = false;
 	nfp_data.isReadOnly = false;
 	nfp_data.hasActiveAmiibo = false;
@@ -260,8 +274,16 @@ void nnNfpExport_Initialize(PPCInterpreter_t* hCPU)
 void nnNfpExport_Finalize(PPCInterpreter_t* hCPU)
 {
 	std::lock_guard lock(g_nfpMutex);
+#ifdef CEMUX_PRIVATE_DRC_CAPTURE
+	if(nfp_data.physicalTagGeneration && nfp_data.hasActiveAmiibo){
+		nnNfp_unloadAmiiboLocked();nnNfp_signalDeactivateEventLocked();
+	}
+#endif
 	nfp_data.nfpIsInitialized = false;
 	nfp_data.isDetecting = false;
+#ifdef CEMUX_PRIVATE_DRC_CAPTURE
+	gamepad::link_nfc::HostDemand.Stop();
+#endif
 	nfp_data.isMounted = false;
 	nfp_data.hasActiveAmiibo = false;
 	nfp_data.hasOpenApplicationArea = false;
@@ -277,6 +299,9 @@ void nnNfpExport_StartDetection(PPCInterpreter_t* hCPU)
 	cemuLog_log(LogType::NN_NFP, "StartDetection()");
 	nnNfpLock();
 	nfp_data.isDetecting = true;
+#ifdef CEMUX_PRIVATE_DRC_CAPTURE
+	gamepad::link_nfc::HostDemand.Start();
+#endif
 	nnNfpUnlock();
 	osLib_returnFromFunction(hCPU, BUILD_NN_RESULT(NN_RESULT_LEVEL_SUCCESS, NN_RESULT_MODULE_NN_NFP, 0));
 }
@@ -286,6 +311,12 @@ void nnNfpExport_StopDetection(PPCInterpreter_t* hCPU)
 	cemuLog_log(LogType::NN_NFP, "StopDetection()");
 	nnNfpLock();
 	nfp_data.isDetecting = false;
+#ifdef CEMUX_PRIVATE_DRC_CAPTURE
+	gamepad::link_nfc::HostDemand.Stop();
+	if(nfp_data.physicalTagGeneration && nfp_data.hasActiveAmiibo){
+		nnNfp_unloadAmiiboLocked();nnNfp_signalDeactivateEventLocked();
+	}
+#endif
 	nnNfpUnlock();
 	osLib_returnFromFunction(hCPU, BUILD_NN_RESULT(NN_RESULT_LEVEL_SUCCESS, NN_RESULT_MODULE_NN_NFP, 0));
 }
@@ -799,6 +830,12 @@ void nnNfpExport_CreateApplicationArea(PPCInterpreter_t* hCPU)
 {
 	cemuLog_log(LogType::NN_NFP, "CreateApplicationArea(0x{:08x})", hCPU->gpr[3]);
 	ppcDefineParamPtr(createInfo, NfpCreateInfo_t, 0);
+	std::lock_guard lock(g_nfpMutex);
+	if (!createInfo)
+	{
+		osLib_returnFromFunction(hCPU, 0xC1B03780);
+		return;
+	}
 
 	if (nfp_data.hasOpenApplicationArea || (nfp_data.amiiboInternal.amiiboSettings.flags&0x20))
 	{
@@ -806,7 +843,7 @@ void nnNfpExport_CreateApplicationArea(PPCInterpreter_t* hCPU)
 		osLib_returnFromFunction(hCPU, BUILD_NN_RESULT(NN_RESULT_LEVEL_STATUS, NN_RESULT_MODULE_NN_NFP, 0));
 		return;
 	}
-	if (nfp_data.isReadOnly)
+	if (!nfp_data.hasActiveAmiibo || !nfp_data.isMounted || nfp_data.isReadOnly)
 	{
 		osLib_returnFromFunction(hCPU, BUILD_NN_RESULT(NN_RESULT_LEVEL_STATUS, NN_RESULT_MODULE_NN_NFP, 0));
 		return;
@@ -814,13 +851,18 @@ void nnNfpExport_CreateApplicationArea(PPCInterpreter_t* hCPU)
 
 	void* writePtr = createInfo->initialData.GetPtr();
 	uint32 writeSize = createInfo->initialLen;
-	if (writeSize > sizeof(nfp_data.amiiboInternal.applicationData))
+	if (writeSize > sizeof(nfp_data.amiiboInternal.applicationData) || (writeSize && !writePtr))
 	{
 		// requested write size larger than available space
 		osLib_returnFromFunction(hCPU, BUILD_NN_RESULT(NN_RESULT_LEVEL_STATUS, NN_RESULT_MODULE_NN_NFP, 0));
 		return;
 	}
 
+	const auto previous = nfp_data.amiiboInternal;
+	const bool wasOpen = nfp_data.hasOpenApplicationArea;
+	const uint64 titleId = CafeSystem::GetForegroundTitleId();
+	nfp_data.amiiboInternal.amiiboSettings.appDataTitleIdHigh = static_cast<uint32>(titleId >> 32);
+	nfp_data.amiiboInternal.amiiboSettings.appDataTitleIdLow = static_cast<uint32>(titleId);
 	nfp_data.amiiboInternal.amiiboSettings.setAppDataAppId(createInfo->appAreaId);
 	nfp_data.amiiboInternal.amiiboSettings.flags |= 0x20; // set application data exists bit
 	nfp_data.amiiboInternal.amiiboSettings.appWriteCounter = nfp_data.amiiboInternal.amiiboSettings.appWriteCounter + 1;
@@ -836,7 +878,9 @@ void nnNfpExport_CreateApplicationArea(PPCInterpreter_t* hCPU)
 	// this API forces a flush (unsure, but without this data written by Smash doesn't stick)
 	if (!nnNfp_writeCurrentAmiibo())
 	{
-		cemuLog_log(LogType::Force, "Failed to write Amiibo file data when trying to remove appArea");
+		nfp_data.amiiboInternal = previous;
+		nfp_data.hasOpenApplicationArea = wasOpen;
+		cemuLog_log(LogType::Force, "Failed to write Amiibo data when creating appArea");
 		osLib_returnFromFunction(hCPU, BUILD_NN_RESULT(NN_RESULT_LEVEL_STATUS, NN_RESULT_MODULE_NN_NFP, 0));
 		return;
 	}
@@ -847,8 +891,9 @@ void nnNfpExport_CreateApplicationArea(PPCInterpreter_t* hCPU)
 void nnNfpExport_DeleteApplicationArea(PPCInterpreter_t* hCPU)
 {
 	cemuLog_log(LogType::NN_NFP, "DeleteApplicationArea()");
+	std::lock_guard lock(g_nfpMutex);
 
-	if (nfp_data.isReadOnly)
+	if (!nfp_data.hasActiveAmiibo || !nfp_data.isMounted || nfp_data.isReadOnly)
 	{
 		osLib_returnFromFunction(hCPU, BUILD_NN_RESULT(NN_RESULT_LEVEL_STATUS, NN_RESULT_MODULE_NN_NFP, 0));
 		return;
@@ -859,13 +904,22 @@ void nnNfpExport_DeleteApplicationArea(PPCInterpreter_t* hCPU)
 		return;
 	}
 
+	const auto previous = nfp_data.amiiboInternal;
+	const bool wasOpen = nfp_data.hasOpenApplicationArea;
 	nfp_data.amiiboInternal.amiiboSettings.setAppDataAppId(0);
+	nfp_data.amiiboInternal.amiiboSettings.appDataTitleIdHigh = 0;
+	nfp_data.amiiboInternal.amiiboSettings.appDataTitleIdLow = 0;
 	nfp_data.amiiboInternal.amiiboSettings.flags &= ~0x20;
-	nfp_data.amiiboInternal.amiiboSettings.appWriteCounter = nfp_data.amiiboInternal.amiiboSettings.appWriteCounter + 1;
+	if (nfp_data.amiiboInternal.amiiboSettings.appWriteCounter != 0xFFFF)
+		nfp_data.amiiboInternal.amiiboSettings.appWriteCounter = nfp_data.amiiboInternal.amiiboSettings.appWriteCounter + 1;
+	memset(nfp_data.amiiboInternal.applicationData, 0, sizeof(nfp_data.amiiboInternal.applicationData));
+	nfp_data.hasOpenApplicationArea = false;
 
 	// this API forces a flush
 	if (!nnNfp_writeCurrentAmiibo())
 	{
+		nfp_data.amiiboInternal = previous;
+		nfp_data.hasOpenApplicationArea = wasOpen;
 		cemuLog_log(LogType::Force, "Failed to write Amiibo file data when trying to remove appArea");
 		osLib_returnFromFunction(hCPU, BUILD_NN_RESULT(NN_RESULT_LEVEL_STATUS, NN_RESULT_MODULE_NN_NFP, 0));
 		return;
@@ -873,6 +927,66 @@ void nnNfpExport_DeleteApplicationArea(PPCInterpreter_t* hCPU)
 
 	osLib_returnFromFunction(hCPU, BUILD_NN_RESULT(NN_RESULT_LEVEL_SUCCESS, NN_RESULT_MODULE_NN_NFP, 0));
 }
+
+#ifdef CEMUX_PRIVATE_DRC_CAPTURE
+void nnNfpExport_Format(PPCInterpreter_t* hCPU)
+{
+	// The native amiibo Settings app calls Format(const uint8*, int) after
+	// confirmation. Its optional input initializes at most 216 application bytes.
+	ppcDefineParamStructPtr(initialData, uint8, 0);
+	const sint32 initialSize = static_cast<sint32>(hCPU->gpr[4]);
+	if (initialSize < 0 || initialSize > static_cast<sint32>(sizeof(nfp_data.amiiboInternal.applicationData)) ||
+		(initialSize && !initialData))
+	{
+		osLib_returnFromFunction(hCPU, 0xC1B03700);
+		return;
+	}
+	std::lock_guard lock(g_nfpMutex);
+	// Format is called in Found state, without Mount(), as well as after mounting.
+	if (!nfp_data.nfpIsInitialized || !nfp_data.hasActiveAmiibo ||
+		(nfp_data.isMounted && nfp_data.isReadOnly))
+	{
+		osLib_returnFromFunction(hCPU, BUILD_NN_RESULT_STATUS(NN_RESULT_MODULE_NN_NFP, 0x6400));
+		return;
+	}
+	const auto previous = nfp_data.amiiboInternal;
+	const bool wasOpen = nfp_data.hasOpenApplicationArea;
+	const bool wasInvalid = nfp_data.hasInvalidHMAC;
+	// Reset may repair corrupt writable data, but must never replace the locked
+	// identity signature. Decryption has already recomputed that signature.
+	if (memcmp(nfp_data.amiiboNFCData.tagHMAC, nfp_data.amiiboInternal.tagHMAC, 32) != 0)
+	{
+		osLib_returnFromFunction(hCPU, BUILD_NN_RESULT_STATUS(NN_RESULT_MODULE_NN_NFP, 0xC800));
+		return;
+	}
+	// Clear registration and game data together. Preserve the physical identity,
+	// model, key-generation salt, lock/configuration pages and write counter.
+	memset(&nfp_data.amiiboInternal.amiiboSettings, 0, sizeof(nfp_data.amiiboInternal.amiiboSettings));
+	memset(nfp_data.amiiboInternal.applicationData, 0, sizeof(nfp_data.amiiboInternal.applicationData));
+	if (initialSize)
+		memcpy(nfp_data.amiiboInternal.applicationData, initialData, initialSize);
+	nfp_data.hasOpenApplicationArea = false;
+	nfp_data.hasInvalidHMAC = false;
+	const bool written = nnNfp_writeCurrentAmiibo();
+	if (!written)
+	{
+		nfp_data.amiiboInternal = previous;
+		nfp_data.hasOpenApplicationArea = wasOpen;
+		nfp_data.hasInvalidHMAC = wasInvalid;
+	}
+	cemuLog_log(LogType::Force, "amiibo Settings reset: confirmed_write={} physical={}", written, nfp_data.physicalTagGeneration != 0);
+	osLib_returnFromFunction(hCPU, written ? 0 : BUILD_NN_RESULT_STATUS(NN_RESULT_MODULE_NN_NFP, 0x3E880));
+}
+
+void nnNfpExport_Restore(PPCInterpreter_t* hCPU)
+{
+	std::lock_guard lock(g_nfpMutex);
+	// A valid tag does not need restoration. Never report a corrupted tag as
+	// restored: this emulator has no native console backup for the figure.
+	const uint32 code = !nfp_data.hasActiveAmiibo ? 0x6400 : nfp_data.hasInvalidHMAC ? 0x38480 : 0x11800;
+	osLib_returnFromFunction(hCPU, BUILD_NN_RESULT_STATUS(NN_RESULT_MODULE_NN_NFP, code));
+}
+#endif
 
 void nnNfpExport_Flush(PPCInterpreter_t* hCPU)
 {
@@ -1087,6 +1201,8 @@ void nnNfpExport_GetAmiiboSettingsArgs(PPCInterpreter_t* hCPU)
 
 static void nnNfp_unloadAmiiboLocked()
 {
+	if(nfp_data.physicalTagGeneration)nfp_data.hasOpenApplicationArea=false;
+	nfp_data.physicalTagGeneration=0;
 	nfp_data.isMounted = false;
 	nfp_data.hasActiveAmiibo = false;
 	nfp_data.amiiboProcessedData.uidLength = 0;
@@ -1130,7 +1246,7 @@ bool nnNfp_touchNfcTagFromFile(const fs::path& filePath, uint32* nfcError)
 	return nnNfp_touchNfcTagFromBytes({reinterpret_cast<const uint8*>(nfcData->data()), nfcData->size()}, filePath, nfcError);
 }
 
-bool nnNfp_touchNfcTagFromBytes(std::span<const uint8> data, const fs::path& filePath, uint32* nfcError, NfpWriteback writer)
+bool nnNfp_touchNfcTagFromBytes(std::span<const uint8> data, const fs::path& filePath, uint32* nfcError, NfpWriteback writer, uint32 physicalGeneration)
 {
 	AmiiboRawNFCData rawData = { 0 };
 	if (data.size() < sizeof(AmiiboRawNFCData))
@@ -1194,7 +1310,11 @@ bool nnNfp_touchNfcTagFromBytes(std::span<const uint8> data, const fs::path& fil
 		cemuLog_log(LogType::Force, "nn_nfp: Mismatch in serial checksum of scanned NFC tag");
 	}
 	nnNfpLock();
-	if (filePath.empty() && (!nfp_data.nfpIsInitialized || !nfp_data.isDetecting))
+	if (filePath.empty() && (!nfp_data.nfpIsInitialized || !nfp_data.isDetecting
+#ifdef CEMUX_PRIVATE_DRC_CAPTURE
+        || (physicalGeneration && !gamepad::link_nfc::HostDemand.Matches(physicalGeneration))
+#endif
+        ))
 	{
 		nnNfpUnlock();
 		*nfcError = NFC_ERROR_NO_ACCESS;
@@ -1217,6 +1337,7 @@ bool nnNfp_touchNfcTagFromBytes(std::span<const uint8> data, const fs::path& fil
 	else
 		nfp_data.remoteBytes.clear();
 	nfp_data.hasActiveAmiibo = true;
+	nfp_data.physicalTagGeneration=physicalGeneration;
 	if (nfp_data.activateEvent)
 	{
 		MEMPTR<coreinit::OSEvent> osEvent(nfp_data.activateEvent);
@@ -1234,9 +1355,20 @@ bool nnNfp_writeCurrentAmiibo()
 	if (!nfp_data.hasActiveAmiibo || (nfp_data.amiiboPath.empty() && !nfp_data.remoteWriter) ||
 		(nfp_data.remoteWriter && nfp_data.hasInvalidHMAC))
 	{
+		cemuLog_log(LogType::Force, "amiibo write refused: active={} writer={} file={} invalid_hmac={} physical={}",
+			nfp_data.hasActiveAmiibo, bool(nfp_data.remoteWriter), !nfp_data.amiiboPath.empty(),
+			nfp_data.hasInvalidHMAC, nfp_data.physicalTagGeneration != 0);
 		nnNfpUnlock();
 		return false;
 	}
+
+	const auto previous = nfp_data.amiiboInternal;
+	// Registration CRC covers the Mii plus its extension fields, excluding the
+	// title/application identifiers between them in the on-tag representation.
+	std::array<uint8, 0x7E> registration{};
+	memcpy(registration.data(), nfp_data.amiiboInternal.amiiboSettings.mii, 0x60);
+	memcpy(registration.data() + 0x60, reinterpret_cast<const uint8*>(&nfp_data.amiiboInternal) + 0xBA, 0x1E);
+	nfp_data.amiiboInternal.amiiboSettings.ukn0D8 = crc32_calc(registration.data(), registration.size());
 
 	uint16 writeCounter = nfp_data.amiiboInternal.writeCounterLow + (nfp_data.amiiboInternal.writeCounterHigh << 8);
 	writeCounter++;
@@ -1250,6 +1382,12 @@ bool nnNfp_writeCurrentAmiibo()
 	if (nfp_data.remoteWriter)
 	{
 		auto updated = nfp_data.remoteBytes;
+		if (updated.size() < sizeof(nfcData))
+		{
+			nfp_data.amiiboInternal = previous;
+			nnNfpUnlock();
+			return false;
+		}
 		std::memcpy(updated.data(), &nfcData, sizeof(nfcData));
 		written = nfp_data.remoteWriter(updated);
 		if (written)
@@ -1264,8 +1402,7 @@ bool nnNfp_writeCurrentAmiibo()
 		nfp_data.amiiboNFCData = nfcData;
 	else
 	{
-		nfp_data.amiiboInternal.writeCounterLow = (writeCounter - 1) & 0xFF;
-		nfp_data.amiiboInternal.writeCounterHigh = ((writeCounter - 1) >> 8) & 0xFF;
+		nfp_data.amiiboInternal = previous;
 	}
 
 	nnNfpUnlock();
@@ -1283,6 +1420,21 @@ void nnNfp_update()
 	// make sure amiibo is still touching after acquiring lock
 	if (nfp_data.hasActiveAmiibo == false)
 		return;
+#ifdef CEMUX_PRIVATE_DRC_CAPTURE
+	if (nfp_data.physicalTagGeneration && nfp_data.remoteWriter)
+	{
+		// The file-picker's 1.5 second synthetic tap must not eject a physical
+		// figure while the user is confirming a settings write. StopDetection,
+		// Finalize and a lost GamePad connection still release it. Every physical
+		// write separately rereads and verifies the real tag before changing it.
+		if (gamepad::link_nfc::HostDemand.Matches(nfp_data.physicalTagGeneration) &&
+			gamepad::link_nfc_write::HostMailbox.Current(nfp_data.physicalTagGeneration, gamepad::link_nfc_write::Now()))
+			return;
+		nnNfp_unloadAmiiboLocked();
+		nnNfp_signalDeactivateEventLocked();
+		return;
+	}
+#endif
 	uint32 amiiboElapsedTouchTime = GetTickCount() - nfp_data.amiiboTouchTime;
 	if (amiiboElapsedTouchTime >= 1500)
 	{
@@ -1401,6 +1553,9 @@ namespace nn::nfp
 
 	void nnNfp_load()
 	{
+#ifdef CEMUX_PRIVATE_DRC_CAPTURE
+        gamepad::link_nfc::HostDemand.Stop();
+#endif
 		osLib_addFunction("nn_nfp", "AntennaCheck__Q2_2nn3nfpFv", nnNfpExport_Initialize);
 		osLib_addFunction("nn_nfp", "Finalize__Q2_2nn3nfpFv", nnNfpExport_Finalize);
 		osLib_addFunction("nn_nfp", "SetActivateEvent__Q2_2nn3nfpFP7OSEvent", nnNfpExport_SetActivateEvent);
@@ -1423,6 +1578,10 @@ namespace nn::nfp
 		osLib_addFunction("nn_nfp", "OpenApplicationArea__Q2_2nn3nfpFUi", nnNfpExport_OpenApplicationArea);
 		osLib_addFunction("nn_nfp", "CreateApplicationArea__Q2_2nn3nfpFRCQ3_2nn3nfp25ApplicationAreaCreateInfo", nnNfpExport_CreateApplicationArea);
 		osLib_addFunction("nn_nfp", "DeleteApplicationArea__Q2_2nn3nfpFv", nnNfpExport_DeleteApplicationArea);
+#ifdef CEMUX_PRIVATE_DRC_CAPTURE
+		osLib_addFunction("nn_nfp", "Format__Q2_2nn3nfpFPCUci", nnNfpExport_Format);
+		osLib_addFunction("nn_nfp", "Restore__Q2_2nn3nfpFv", nnNfpExport_Restore);
+#endif
 		osLib_addFunction("nn_nfp", "ReadApplicationArea__Q2_2nn3nfpFPvUi", nnNfpExport_ReadApplicationArea);
 		osLib_addFunction("nn_nfp", "WriteApplicationArea__Q2_2nn3nfpFPCvUiRCQ3_2nn3nfp5TagId", nnNfpExport_WriteApplicationArea);
 

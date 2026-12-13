@@ -4,8 +4,8 @@
 namespace gamepad::capture_cadence {
 constexpr std::int64_t Period=33333, Slack=1000;
 constexpr bool Due(std::int64_t now,std::int64_t next) { return now+Slack>=next; }
-constexpr std::int64_t Advance(std::int64_t now,std::int64_t next) {
-    return (next+Period<now?now:next)+Period;
+constexpr std::int64_t Advance(std::int64_t now,std::int64_t next,std::int64_t period=Period) {
+    return (next+period<now?now:next)+period;
 }
 inline bool Verify() {
     unsigned old_count=0,new_count=0;
@@ -21,7 +21,12 @@ inline bool Verify() {
         const auto now=1000000+std::int64_t(i)*16667+(i%2?0:400);
         if (Due(now,new_next)) { ++count60; new_next=Advance(now,new_next); }
     }
-    return count60>=359 && count60<=361 && !Due(1000000,1002000) &&
+    unsigned physical=0;new_next=1000000;
+    for(unsigned i=0;i<720;++i){
+        const auto now=1000000+std::int64_t(i)*16683+(i%2?0:400);
+        if(Due(now,new_next)){++physical;new_next=Advance(now,new_next,16683);}
+    }
+    return physical==720 && count60>=359 && count60<=361 && !Due(1000000,1002000) &&
         Advance(2000000,1000000)==2033333 && !Due(2001000,2033333);
 }
 }

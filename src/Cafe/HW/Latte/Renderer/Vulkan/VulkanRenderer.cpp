@@ -778,6 +778,8 @@ VulkanRenderer::VulkanRenderer()
 
 	void* deviceExtensionFeatures = nullptr;
 	StarFoxNativeDepth::deviceEnabled = false;
+	StarFoxNativeDepth::physicalModeAtDeviceStart = CafeSystem::GetForegroundTitleId() == 0x000500001010ec00ull &&
+		coreinit::NativeHomeSession::UsesPhysicalGamePad();
 	VkPhysicalDeviceDepthClipControlFeaturesEXT nativeDepthFeature{};
 	// Device creation precedes title activation; use the feature only in gated shaders/pipelines.
 	{

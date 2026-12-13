@@ -5,12 +5,24 @@
 #include <iphlpapi.h>
 #include <wincrypt.h>
 #include <fstream>
-#include <wx/choicdlg.h>
+#include "../../../externals/double-shot/private-source/LocalHostPolicy.h"
+#include "../../../externals/double-shot/private-source/PrivateGamePadHost.h"
 #include <wx/msgdlg.h>
+#include <commctrl.h>
 #include "input/InputManager.h"
 #include "Cafe/OS/libs/coreinit/HomeSession.h"
+#include "../../../externals/double-shot/private-source/LinkMic.h"
 
 namespace DoubleShotSetup {
+inline bool LocalOnlySaved()noexcept
+{
+    try{
+    const auto path=ActiveSettings::GetUserDataPath()/"double-shot-transport.txt";
+    if(!fs::exists(path)||fs::file_size(path)>16)return false;
+    std::ifstream file(path,std::ios::binary);std::string value((std::istreambuf_iterator<char>(file)),{});
+    return doubleshot::local_host::LocalOnly(value);
+    }catch(...){return false;}
+}
 inline wxArrayString PrivateAddresses()
 {
 	std::vector<IP_ADAPTER_ADDRESSES> buffer(64);
@@ -85,6 +97,7 @@ inline std::string LoadOrCreateCode(const fs::path& path)
 
 inline void Configure(const std::string& code, const std::wstring& address)
 {
+	gamepad::link_mic::PhysicalMode=address==L"127.0.0.1" && doubleshot::desktop::Enabled(0);
 	const auto evidence=ActiveSettings::GetUserDataPath()/"double-shot-capture";
 	const auto wide_code=std::wstring(code.begin(),code.end());
 	if(_wputenv_s(L"CEMUX_OFFLINE_DRC_FRAMES",L"1400") ||
@@ -98,23 +111,55 @@ inline void Configure(const std::string& code, const std::wstring& address)
 
 inline void Restore()
 {
-	if(coreinit::NativeHomeSession::IsHelperStartup() || std::getenv("CEMUX_ALLY_CODE") ||
-	   std::getenv("CEMUX_OFFLINE_DRC_LIVE") || std::getenv("CEMUX_OFFLINE_DRC_CAPTURE")) return;
+	if(coreinit::NativeHomeSession::IsHelperStartup()) return;
+	const auto* inheritedBind=std::getenv("CEMUX_ALLY_BIND");
+	gamepad::link_mic::PhysicalMode=doubleshot::desktop::Enabled(0) &&
+		(!inheritedBind || std::string_view(inheritedBind)=="127.0.0.1");
+	if(std::getenv("CEMUX_ALLY_CODE") || std::getenv("CEMUX_OFFLINE_DRC_LIVE") ||
+	   std::getenv("CEMUX_OFFLINE_DRC_CAPTURE"))
+	{
+		// Stop Game starts a fresh Cemu process with the current stream settings.
+		// Its inherited code is still valid, but the previous owner's PID/birth
+		// registration expires. Advertise this process without replacing the key
+		// or the explicitly configured stream/capture paths.
+		try
+		{
+			const auto* code=std::getenv("CEMUX_ALLY_CODE");
+			const auto* bind=std::getenv("CEMUX_ALLY_BIND");
+			if(code && bind && std::string_view(bind)=="127.0.0.1" &&
+			   doubleshot::desktop::Enabled(0) && doubleshot::desktop::ValidKey(code))
+			{
+				doubleshot::desktop::RegisterApplication(0);doubleshot::desktop::Publish(0,code);
+				doubleshot::desktop::OpenReceiver();
+				cemuLog_log(LogType::Force,"Double Shot: registered inherited physical GamePad host for this replacement process");
+			}
+		}
+		catch(const std::exception& error)
+		{
+			cemuLog_log(LogType::Force,"Double Shot: could not register inherited GamePad host: {}",error.what());
+		}
+		return;
+	}
 	try
 	{
 		const auto path=ActiveSettings::GetUserDataPath()/"double-shot-host.dpapi";
-		if(!fs::exists(path)) return;
+		if(!fs::exists(path)&&!doubleshot::desktop::Enabled(0)) return;
 		// Keep the saved identity across launches, including changes of LAN address.
 		const auto* bind=_wgetenv(L"CEMUX_ALLY_BIND");
 		std::wstring address;
-		if(bind && *bind) address=bind;
+        if(bind && *bind) address=bind;
+        else if(LocalOnlySaved()||doubleshot::desktop::Enabled(0)) address=L"127.0.0.1";
 		else
 		{
 			const auto addresses=PrivateAddresses();
 			if(addresses.empty()) throw std::runtime_error("No private LAN address is available for Double Shot");
 			address=addresses[0].ToStdWstring();
 		}
-		Configure(LoadOrCreateCode(path),address);
+		const auto code=LoadOrCreateCode(path);
+        Configure(code,address);
+        if(doubleshot::desktop::Enabled(0)){
+            doubleshot::desktop::RegisterApplication(0);doubleshot::desktop::Publish(0,code);doubleshot::desktop::OpenReceiver();
+        }
 		cemuLog_log(LogType::Force,"Double Shot: restored saved host setup; stream starts with the game");
 	}
 	catch(const std::exception& error)
@@ -123,35 +168,26 @@ inline void Restore()
 	}
 }
 
-inline void Open(wxWindow* owner)
+inline void OpenHandheld(wxWindow* owner)
 {
 	const auto addresses=PrivateAddresses();
-	if(addresses.empty())
-	{
-		wxMessageBox("No private LAN address was found. Connect the PC and Ally to the same network.",
-			"Double Shot",wxOK|wxICON_WARNING,owner);
-		return;
-	}
-	wxString address=addresses[0];
-	if(addresses.size()>1)
-	{
-		wxSingleChoiceDialog select(owner,"Choose the PC address on the Ally's network.","Double Shot",addresses);
-		select.SetSelection(0);
-		if(select.ShowModal()!=wxID_OK) return;
-		address=select.GetStringSelection();
-	}
+    if(addresses.empty()){
+        wxMessageBox("No private LAN address is available. Connect this PC and the handheld to the same network.","Double Shot",wxOK|wxICON_INFORMATION,owner);return;
+    }
+    const bool local=false;
+    const wxString address=addresses[0];
 	try
 	{
 		const auto data=ActiveSettings::GetUserDataPath();
 		const auto code=LoadOrCreateCode(data/"double-shot-host.dpapi");
 		Configure(code,address.ToStdWstring());
-		const auto first=InputManager::instance().get_controller(0);
-		const bool occupied=first && first->type()!=EmulatedController::VPAD;
+        const auto mode=doubleshot::local_host::Setting(local);
+        std::ofstream transport(data/"double-shot-transport.txt",std::ios::binary|std::ios::trunc);
+        transport.write(mode.data(),mode.size());transport.close();
+        if(!transport)throw std::runtime_error("Host configured, but its local/LAN preference could not be saved");
+        doubleshot::desktop::SetMode(0,false);doubleshot::desktop::Withdraw(0);
 		wxMessageDialog details(owner,
-			"On the Ally, select the CemuX tab.\n\nHost IP: "+address+"\nCode: "+wxString::FromUTF8(code)+
-			"\n\nStart the game to connect. "+(occupied?
-			wxString("Controller 1 is another controller type. Choose Wii U GamePad in Input Settings before connecting; other players will not be replaced."):
-			wxString("Double Shot automatically uses Controller 1 while connected and restores its physical profile on disconnect. Buttons can be assigned or swapped in Double Shot and mapped in CemuX Input Settings.")),
+            "Host IP: "+address+"\nCode: "+wxString::FromUTF8(code),
 			"Double Shot for CemuX",wxOK|wxICON_INFORMATION);
 		details.ShowModal();
 	}
@@ -160,4 +196,49 @@ inline void Open(wxWindow* owner)
 		wxMessageBox(wxString::FromUTF8(error.what()),"Double Shot",wxOK|wxICON_WARNING,owner);
 	}
 }
+inline void PairGamePad(wxWindow* owner)
+{
+    try{
+        if(CafeSystem::IsTitleRunning()){
+            if(!doubleshot::desktop::Enabled(0)){
+                wxMessageBox("Stop the game before switching from Handheld PC to Wii U GamePad mode.","Double Shot",wxOK|wxICON_INFORMATION,owner);return;
+            }
+        }else{
+            doubleshot::desktop::SetMode(0,true);
+            const auto code=LoadOrCreateCode(ActiveSettings::GetUserDataPath()/"double-shot-host.dpapi");
+            Configure(code,L"127.0.0.1");
+            const auto mode=doubleshot::local_host::Setting(true);
+            std::ofstream transport(ActiveSettings::GetUserDataPath()/"double-shot-transport.txt",std::ios::binary|std::ios::trunc);
+            transport.write(mode.data(),mode.size());transport.close();
+            if(!transport)throw std::runtime_error("Could not save the GamePad connection setting");
+            doubleshot::desktop::RegisterApplication(0);doubleshot::desktop::Publish(0,code);
+        }
+        if(!doubleshot::desktop::OpenReceiver(true))throw std::runtime_error("DoubleShot GamePad Edition was not found. Place its release folder beside the emulator folder, or run its firmware installer once.");
+    }catch(const std::exception& error){wxMessageBox(wxString::FromUTF8(error.what()),"Double Shot",wxOK|wxICON_WARNING,owner);}
+}
+inline void Open(wxWindow* owner)
+{
+    // Native command links own their text/background colors. A wx list box
+    // inherited white text while Windows kept its selection area white.
+    const TASKDIALOG_BUTTON devices[]{
+        {100,L"Handheld PC\nUse the existing LAN address and connection code."},
+        {101,L"GamePad\nPair a physical Wii U GamePad through the C5 USB adapter."}};
+    TASKDIALOGCONFIG dialog{};dialog.cbSize=sizeof(dialog);
+    dialog.hwndParent=owner?static_cast<HWND>(owner->GetHandle()):nullptr;
+    dialog.dwFlags=TDF_USE_COMMAND_LINKS|TDF_ALLOW_DIALOG_CANCELLATION|TDF_SIZE_TO_CONTENT;
+    dialog.dwCommonButtons=TDCBF_CANCEL_BUTTON;
+    dialog.pszWindowTitle=L"Set up Double Shot";dialog.pszMainInstruction=L"Choose your device";
+    dialog.cButtons=2;dialog.pButtons=devices;dialog.nDefaultButton=doubleshot::desktop::Enabled(0)?101:100;
+    int selected=0;const auto shown=TaskDialogIndirect(&dialog,&selected,nullptr,nullptr);
+    if(FAILED(shown)){
+        wxMessageBox("Could not open the Double Shot device chooser.","Double Shot",wxOK|wxICON_WARNING,owner);return;
+    }
+    if(selected!=100&&selected!=101)return;
+    try{
+        const bool gamepad=selected==101;
+        if(!gamepad){OpenHandheld(owner);return;}
+        PairGamePad(owner);
+    }catch(const std::exception& error){wxMessageBox(wxString::FromUTF8(error.what()),"Double Shot",wxOK|wxICON_WARNING,owner);}
+}
+
 }

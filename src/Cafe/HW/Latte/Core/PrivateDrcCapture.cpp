@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "Cafe/HW/Latte/Core/PrivateDrcCapture.h"
+#include "Cafe/HW/Latte/Core/PrivateVideoColor.h"
 #ifdef CEMUX_ALLY_DOUBLE_SHOT_TUNED
 #include "LinkCaptureCadence.h"
 #endif
@@ -8,11 +9,13 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanTextureReadback.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureVk.h"
 #include "DrhEncoder.h"
+#include "PhysicalCaptureMailbox.h"
 #ifdef CEMUX_PRIVATE_DRC_LIVE
 #include "LiveDrcPreview.h"
 #endif
 #ifdef CEMUX_PRIVATE_CAFEPAD_HOME
 #include "CafePadHomeStream.h"
+#include "Cafe/OS/libs/coreinit/HomeSession.h"
 #endif
 #include <algorithm>
 #include <atomic>
@@ -43,11 +46,29 @@ enum class Gamma { None, ToLinear, ToSRGB };
 struct Frame
 {
 	unsigned width, height;
-	bool osScreen, padWindow, packed10;
+	bool osScreen, padWindow, packed10, packed11;
 	Gamma gamma;
+	bool physical{};
 	std::int64_t timeUs;
 	std::size_t Size() const { return std::size_t(width) * height * 4; }
 };
+
+struct CaptureMetrics {
+	struct Event {std::int64_t time,captured;const char* stage;};
+	std::array<Event,65536> events{};std::atomic_uint eventCount{};
+	void Note(const char* stage,std::int64_t captured=0){const auto i=eventCount.fetch_add(1);if(i<events.size())events[i]={std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count(),captured,stage};}
+	std::atomic_uint64_t observeLast{},observeGapMax{},readbackAgeMax{},conversionMax{},submitAgeMax{},mailboxReplaced{};
+	static void Max(std::atomic_uint64_t& value,std::uint64_t sample){auto old=value.load();while(sample>old&&!value.compare_exchange_weak(old,sample)){};}
+	void Save(const std::filesystem::path& dir){
+		if(!observeLast)return;
+		std::ofstream out(dir/"physical-capture-stages.txt");
+		out<<"observe_gap_max_us="<<observeGapMax<<"\nreadback_age_max_us="<<readbackAgeMax
+		   <<"\nconversion_max_us="<<conversionMax<<"\nsubmit_age_max_us="<<submitAgeMax
+		   <<"\npending_replacements="<<mailboxReplaced<<"\nphysical_only=1\n";
+		std::ofstream trace(dir/"physical-capture-stages.csv");trace<<"stage,time_us,captured_us\n";
+		for(unsigned i=0;i<std::min<unsigned>(eventCount,events.size());++i)trace<<events[i].stage<<','<<events[i].time<<','<<events[i].captured<<'\n';
+	}
+} s_captureMetrics;
 
 void Convert(const uint8* rgba, const Frame& frame, std::span<uint8> yuv)
 {
@@ -83,6 +104,7 @@ void Convert(const uint8* rgba, const Frame& frame, std::span<uint8> yuv)
 						const auto to8 = [](uint32 component) { return ((component & 1023) * 255 + 511) / 1023; };
 						red = to8(bits); green = to8(bits >> 10); blue = to8(bits >> 20);
 					}
+					else if(frame.packed11){uint32 bits;std::memcpy(&bits,p,sizeof(bits));const auto rgb=gamepad::video_color::UnpackR11G11B10(bits);red=rgb[0];green=rgb[1];blue=rgb[2];}
 					const int r = color[red], g = color[green], b = color[blue];
 					yPlane[(y + dy) * Width + x + dx] = 16 + ((66 * r + 129 * g + 25 * b + 128) >> 8);
 					sumR += r; sumG += g; sumB += b;
@@ -101,7 +123,7 @@ void Convert(const uint8* rgba, const Frame& frame, std::span<uint8> yuv)
 class Recorder
 {
 public:
-	Recorder(const wchar_t* path, unsigned limit, bool live) : m_thread([this, dir = std::filesystem::path(path), limit, live] { Run(dir, limit, live); }) {}
+	Recorder(const wchar_t* path, unsigned limit, bool live) : m_live(live),m_thread([this, dir = std::filesystem::path(path), limit, live] { Run(dir, limit, live); }) {}
 #ifdef CEMUX_PRIVATE_CAFEPAD_HOME
 	explicit Recorder(gamepad::home_stream::Channel applet) : m_thread([this, applet = std::move(applet)] { RunApplet(applet); }) {}
 #endif
@@ -114,6 +136,12 @@ public:
 	bool Available() const { return m_ready && !m_busy; }
 	void Push(const Frame& frame, const uint8* rgba)
 	{
+		if(frame.physical&&m_live){
+			if(!m_ready)return;
+			if(m_physical.Pending())++s_captureMetrics.mailboxReplaced;
+			if(m_physical.Push(frame,std::span(rgba,frame.Size())))m_wake.notify_one();
+			return;
+		}
 		std::unique_lock lock(m_lock, std::try_to_lock);
 		if (!lock || !Available())
 			return;
@@ -154,6 +182,7 @@ private:
 #ifdef CEMUX_PRIVATE_DRC_LIVE
 	void RunLive(const std::filesystem::path& dir, unsigned limit)
 	{
+		struct SaveMetrics {const std::filesystem::path& path;~SaveMetrics(){try{s_captureMetrics.Save(path);}catch(...){}}} saveMetrics{dir};
 		std::ofstream progress(dir / "live-progress.csv");
 		if (!progress) throw std::runtime_error("Cannot open live progress log");
 		progress << "received,wall_us\n" << std::flush;
@@ -191,7 +220,8 @@ private:
 			{
 				std::unique_lock lock(m_lock);
 				if (m_stop) return;
-				if (std::exchange(m_frame, {})) m_busy = false;
+					if (std::exchange(m_frame, {})) m_busy = false;
+					m_physical.Clear();
 				lock.unlock();
 				if (applet->view->Read(yuv))
 				{
@@ -208,12 +238,20 @@ private:
 			std::optional<Frame> frame;
 			{
 				std::unique_lock lock(m_lock);
-				m_wake.wait_for(lock, std::chrono::milliseconds(20), [&] { return m_stop || m_frame.has_value(); });
+				m_wake.wait_for(lock, std::chrono::milliseconds(20), [&] { return m_stop || m_frame.has_value() || m_physical.Pending(); });
 				if (m_stop) return;
-				frame = std::exchange(m_frame, {});
+				Frame latest{};
+				if(m_physical.Take(latest))frame=latest;else frame = std::exchange(m_frame, {});
 			}
 			if (!frame) continue;
-			Convert(m_rgba.data(), *frame, yuv);
+			const auto conversionBegin=Clock::now();
+			if(frame->physical!=m_priority){SetThreadPriority(GetCurrentThread(),frame->physical?THREAD_PRIORITY_ABOVE_NORMAL:THREAD_PRIORITY_NORMAL);m_priority=frame->physical;}
+			Convert(frame->physical?m_physical.Working().data():m_rgba.data(), *frame, yuv);
+			if(frame->physical){
+				s_captureMetrics.Note("converted",frame->timeUs);
+				CaptureMetrics::Max(s_captureMetrics.conversionMax,std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-conversionBegin).count());
+				CaptureMetrics::Max(s_captureMetrics.submitAgeMax,std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count()-frame->timeUs);
+			}
 #ifdef CEMUX_PRIVATE_CAFEPAD_HOME
 			if (preview.Submit(yuv, frame->timeUs) && std::exchange(m_appletFrame, false))
 				cemuLog_log(LogType::Force, "CafePad HOME: game GamePad frame returned to the stream");
@@ -304,6 +342,9 @@ private:
 	std::optional<Frame> m_frame;
 	std::atomic_bool m_ready{}, m_busy{};
 	bool m_stop{};
+	const bool m_live{};
+	bool m_priority{};
+	doubleshot::capture::LatestRgba<Frame> m_physical{kMaxBytes};
 #ifdef CEMUX_PRIVATE_CAFEPAD_HOME
 	bool m_appletFrame{};
 #endif
@@ -381,6 +422,7 @@ void Poll()
 		VulkanRenderer::GetInstance()->ProcessFinishedCommandBuffers();
 	if (!s_readback->IsFinished())
 		return;
+	if(s_frame.physical){s_captureMetrics.Note("ready",s_frame.timeUs);CaptureMetrics::Max(s_captureMetrics.readbackAgeMax,std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count()-s_frame.timeUs);}
 	s_recorder->Push(s_frame, s_readback->GetData());
 	s_readback.reset();
 }
@@ -417,6 +459,15 @@ void Observe(LatteTextureView* view, bool osScreen)
 		return;
 #endif
 	auto* renderer = VulkanRenderer::GetInstance();
+	bool physical=false;
+#ifdef CEMUX_PRIVATE_CAFEPAD_HOME
+	physical=coreinit::NativeHomeSession::UsesPhysicalGamePad();
+#endif
+	if(physical){
+		const auto at=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
+		const auto before=s_captureMetrics.observeLast.exchange(at);if(before)CaptureMetrics::Max(s_captureMetrics.observeGapMax,at-before);
+		s_captureMetrics.Note("observe");
+	}
 	Poll();
 	if (!s_attempted)
 	{
@@ -440,12 +491,19 @@ void Observe(LatteTextureView* view, bool osScreen)
 	const auto now = Clock::now();
 	const auto nowUs = std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
 	const auto nextUs = std::chrono::duration_cast<std::chrono::microseconds>(s_next.time_since_epoch()).count();
+	std::int64_t capturePeriod=33333;
+#ifdef CEMUX_PRIVATE_CAFEPAD_HOME
+	if(coreinit::NativeHomeSession::UsesPhysicalGamePad())capturePeriod=16683;
+#endif
 #ifdef CEMUX_ALLY_DOUBLE_SHOT_TUNED
 	const bool captureDue = gamepad::capture_cadence::Due(nowUs, nextUs);
 #else
 	const bool captureDue = now >= s_next;
 #endif
-	if (!s_recorder || !s_recorder->Available() || s_readback || !captureDue)
+	// Poll hands a completed staging buffer to the conversion thread. Start the
+	// next GPU transfer immediately; waiting for conversion here skips another
+	// scanout and turns a 60-Hz source into roughly 30-Hz capture.
+	if (!s_recorder || s_readback || !captureDue)
 		return;
 	auto* texture = static_cast<LatteTextureVk*>(view->baseTexture);
 	if (texture->isDepth ||
@@ -454,9 +512,10 @@ void Observe(LatteTextureView* view, bool osScreen)
 		return;
 	const bool srgb = view->format == Latte::E_GX2SURFFMT::R8_G8_B8_A8_SRGB;
 	const bool packed10 = view->format == Latte::E_GX2SURFFMT::R10_G10_B10_A2_UNORM;
-	const auto expected = packed10 ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 :
+	const bool packed11 = view->format == Latte::E_GX2SURFFMT::R11_G11_B10_FLOAT;
+	const auto expected = packed11 ? VK_FORMAT_B10G11R11_UFLOAT_PACK32 : packed10 ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 :
 		(srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM);
-	if ((!packed10 && !srgb && view->format != Latte::E_GX2SURFFMT::R8_G8_B8_A8_UNORM) || texture->GetFormat() != expected)
+	if ((!packed10 && !packed11 && !srgb && view->format != Latte::E_GX2SURFFMT::R8_G8_B8_A8_UNORM) || texture->GetFormat() != expected)
 		return;
 	sint32 width, height;
 	texture->GetEffectiveSize(width, height, 0);
@@ -464,6 +523,7 @@ void Observe(LatteTextureView* view, bool osScreen)
 		return;
 	// Presentation resolves newer aliased data even when the source view already exists.
 	LatteTexture_UpdateDataToLatest(texture);
+	if(physical)s_captureMetrics.Note("resolved");
 	if (!texture->GetImageObj() || !texture->GetImageObj()->m_image)
 		return;
 	LatteTC_MarkTextureStillInUse(texture);
@@ -472,18 +532,24 @@ void Observe(LatteTextureView* view, bool osScreen)
 		cemuLog_log(LogType::Force, "Private DRC capture could not map staging memory");
 		return Finish(*renderer);
 	}
-	s_frame = {unsigned(width), unsigned(height), osScreen, renderer->IsPadWindowActive(), packed10,
-		srgb == LatteGPUState.drcBufferUsesSRGB ? Gamma::None : (srgb ? Gamma::ToLinear : Gamma::ToSRGB),
+	s_frame = {unsigned(width), unsigned(height), osScreen, renderer->IsPadWindowActive(), packed10,packed11,
+		srgb == LatteGPUState.drcBufferUsesSRGB ? Gamma::None : (srgb ? Gamma::ToLinear : Gamma::ToSRGB),physical,
 		std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count()};
 #ifdef CEMUX_ALLY_DOUBLE_SHOT_TUNED
-	s_next = Clock::time_point(std::chrono::microseconds(gamepad::capture_cadence::Advance(nowUs, nextUs)));
+	s_next = Clock::time_point(std::chrono::microseconds(gamepad::capture_cadence::Advance(nowUs, nextUs,capturePeriod)));
 #else
 	s_next = now + std::chrono::microseconds(33333);
 #endif
 	s_readback = std::make_unique<LatteTextureReadbackInfoVk>(renderer->GetLogicalDevice(), view, uint32(s_frame.Size()));
 	s_readback->SetBuffer(s_buffer, static_cast<uint8*>(s_mapped), 0);
 	s_readback->StartTransfer();
+	if(physical)s_captureMetrics.Note("queued",s_frame.timeUs);
+	// Queue submission does not wait for the GPU. Finish this frame's capture
+	// commands before the emulation thread can enter a long transition workload.
+	if(physical)renderer->SubmitCommandBuffer();
 }
+
+void ObserveTv(){if(s_captureMetrics.observeLast)s_captureMetrics.Note("tv");}
 
 void Finish(VulkanRenderer& renderer)
 {

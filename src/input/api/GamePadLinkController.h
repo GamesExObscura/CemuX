@@ -35,5 +35,7 @@ private:
 	std::mutex m_motion_mutex;
 	WiiUMotionHandler m_motion;
 	uint64 m_generation{}, m_sequence{};
+	uint64 m_received_us{};
+	bool m_physical{};
 	std::chrono::steady_clock::time_point m_previous{};
 };

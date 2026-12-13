@@ -18,7 +18,7 @@ void nnNfp_update();
 bool nnNfp_isInitialized();
 bool nnNfp_touchNfcTagFromFile(const fs::path& filePath, uint32* nfcError);
 using NfpWriteback = std::function<bool(std::span<const uint8>)>;
-bool nnNfp_touchNfcTagFromBytes(std::span<const uint8> data, const fs::path& filePath, uint32* nfcError, NfpWriteback writer = {});
+bool nnNfp_touchNfcTagFromBytes(std::span<const uint8> data, const fs::path& filePath, uint32* nfcError, NfpWriteback writer = {}, uint32 physicalGeneration = 0);
 inline constexpr std::array<uint64, 3> nnNfpAmiiboSettingsTitles{
 	0x000500301006D10Aull, 0x000500301006D00Aull, 0x000500301006D20Aull};
 

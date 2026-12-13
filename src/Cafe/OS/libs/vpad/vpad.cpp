@@ -13,6 +13,11 @@
 #include "input/InputManager.h"
 #include "input/emulated/VPADController.h"
 #include "WindowSystem.h"
+#ifdef CEMUX_PRIVATE_DRC_CAPTURE
+#include "PrivateGamePadHost.h"
+#include "GuestIrBridge.h"
+#include "Cafe/HW/MMU/MMU.h"
+#endif
 #ifdef CEMUX_PRIVATE_DRC_BIDI
 #include "LiveDrcInput.h"
 #include "input/motion/MotionHandler.h"
@@ -289,7 +294,7 @@ namespace vpad
 			// Keep physical controllers owned by the game, but use the helper's
 			// ordinary calibrated mouse/touch path for its native GamePad surface.
 			static VPADController menuTouch(0);
-			menuTouch.ReadTouchOnly(*status);
+			if(!coreinit::NativeHomeSession::UsesPhysicalGamePad())menuTouch.ReadTouchOnly(*status);
 #ifdef CEMUX_PRIVATE_CAFEPAD_HOME
 			if (const auto applet = gamepad::home_stream::applet.load(); applet && applet->view->requested.load())
 			{
@@ -303,7 +308,7 @@ namespace vpad
 			return 1;
 		}
 #ifdef CEMUX_PRIVATE_DRC_BIDI
-		if (channel == 0 && length && !WindowSystem::InputConfigWindowHasFocus())
+        if (channel == 0 && length && !gamepad::live_input::PhysicalRemoteAttached() && !WindowSystem::InputConfigWindowHasFocus())
 		{
 			if (const auto pad = gamepad::live_input::Read())
 			{
@@ -1262,6 +1267,46 @@ void vpadExport_VPADSetGyroDirReviseParam(PPCInterpreter_t* hCPU)
 
 namespace vpad
 {
+#ifdef CEMUX_PRIVATE_DRC_CAPTURE
+	static bool irBaseInitialized{};
+	bool PrivateIrEnabled(){return doubleshot::desktop::Enabled(0);}
+	static void VPADBASEInit(){irBaseInitialized=true;}
+	static void VPADBASEShutdown(){irBaseInitialized=false;gamepad::link_ir::HostMailbox.Stop();}
+	static uint32 VPADBASEIsInit(){return irBaseInitialized;}
+	static uint32 VPADBASEGetIRCStatus(sint32 channel){return channel==0&&PrivateIrEnabled()?gamepad::link_ir::HostMailbox.ReadStatus(gamepad::link_ir::Now()).flags:0;}
+	static void VPADBASEClearIRCEvent(sint32 channel){if(channel==0&&PrivateIrEnabled())gamepad::link_ir::HostMailbox.ClearEvent();}
+	static sint32 VPADGetTVMenuStatus(sint32 channel){return channel==0&&PrivateIrEnabled()&&gamepad::link_ir::HostMailbox.ReadStatus(gamepad::link_ir::Now()).tvMenu;}
+	static sint32 CCRCDCPerIrdaControl(uint32 destination,MEMPTR<uint8> request,uint32 requestSize,MEMPTR<uint8> response,uint32 responseSize){
+		if(!PrivateIrEnabled())return -3;
+		if(!request||!response||requestSize>520||responseSize>520||!memory_isAddressRangeAccessible(request.GetMPTR(),requestSize)||!memory_isAddressRangeAccessible(response.GetMPTR(),responseSize))return -2;
+		return gamepad::guest_ir::Exchange(gamepad::link_ir::HostMailbox,destination,{request.GetPtr(),requestSize},{response.GetPtr(),responseSize},[]{coreinit::OSSleepTicks(coreinit::EspressoTime::GetTimerClock()/1000);});
+	}
+	bool PreparePrivateIrExport(std::string_view module,std::string_view name){
+		if(!gamepad::guest_ir::Export(PrivateIrEnabled(),module,name))return false;
+		if(module.ends_with(".rpl"))module.remove_suffix(4);
+		if(osLib_getFunctionIndex(std::string(module).c_str(),std::string(name).c_str())>=0)return true;
+		cafeExportRegister("nsysccr",CCRCDCPerIrdaControl,LogType::InputAPI);
+		cafeExportRegister("vpadbase",VPADBASEInit,LogType::InputAPI);
+		cafeExportRegister("vpadbase",VPADBASEShutdown,LogType::InputAPI);
+		cafeExportRegister("vpadbase",VPADBASEIsInit,LogType::InputAPI);
+		cafeExportRegister("vpadbase",VPADBASEGetIRCStatus,LogType::InputAPI);
+		cafeExportRegister("vpadbase",VPADBASEClearIRCEvent,LogType::InputAPI);
+		cafeExportRegister("vpad",VPADGetTVMenuStatus,LogType::InputAPI);
+		return true;
+	}
+	class IrdaModule final:public COSModule{
+		std::string_view GetName()override{return "nsysccr";}
+		void RPLMapped()override{PreparePrivateIrExport("nsysccr","CCRCDCPerIrdaControl");}
+		void RPLUnmapped()override{gamepad::link_ir::HostMailbox.Stop();}
+	}static irdaModule;
+	class VpadbaseModule final:public COSModule{
+		std::string_view GetName()override{return "vpadbase";}
+		void RPLMapped()override{PreparePrivateIrExport("vpadbase","VPADBASEGetIRCStatus");}
+		void RPLUnmapped()override{VPADBASEShutdown();}
+	}static vpadbaseModule;
+	COSModule* GetIrdaModule(){return &irdaModule;}
+	COSModule* GetVpadbaseModule(){return &vpadbaseModule;}
+#endif
 	void TickFunction(PPCInterpreter_t* hCPU)
 	{
 		coreinit::PollNativeHomeActivation();
@@ -1308,6 +1353,9 @@ namespace vpad
 
 		void RPLMapped() override
 		{
+#ifdef CEMUX_PRIVATE_DRC_CAPTURE
+			VPADBASEInit();PreparePrivateIrExport("vpad","VPADGetTVMenuStatus");
+#endif
 			cafeExportRegister("vpad", VPADSetBtnRepeat, LogType::InputAPI);
 			cafeExportRegister("vpad", VPADSetSamplingCallback, LogType::InputAPI);
 			cafeExportRegister("vpad", VPADRead, LogType::InputAPI);

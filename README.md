@@ -22,7 +22,8 @@ Get the latest zip from [Releases](../../releases), extract it somewhere safe, a
 - Bluetooth passthrough using a dedicated USB adapter with WinUSB ([setup](docs/USB-BLUETOOTH-PASSTHROUGH.txt)).
 - Virtual Guitar Hero Live controller.
 - Cafe au Lait: a companion Wii U app and importer for bringing your own console system/account files into CemuX ([Cafe au Lait repository](https://github.com/GamesExObscura/Cafe-au-Lait)).
-- Native amiibo registration and writable BIN support.
+- Double Shot and the DoubleShot GamePad Edition: use a Windows handheld or a real Wii U GamePad (through an ESP32-C5-Zero adapter) as a second screen with touch, motion, rumble, microphone, camera and amiibo ([GamePad setup](GAMEPAD-EDITION.md)). Native HOME appears on both screens.
+- Native amiibo registration and writable BIN support, plus physical amiibo read/write through the GamePad ([important write warning](AMIIBO-WRITING.md)).
 - Wii U / 3DS Link with AzaharX over the same PC or LAN ([setup](docs/WIIU-3DS-LAN.txt)).
 - Per-game GX2 full-sync controls and several stability and responsiveness fixes.
 

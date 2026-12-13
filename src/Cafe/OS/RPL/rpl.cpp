@@ -17,6 +17,9 @@
 #include "config/ActiveSettings.h"
 #include "Cafe/OS/libs/coreinit/coreinit_DynLoad.h"
 #include "COSModule.h"
+#ifdef CEMUX_PRIVATE_DRC_CAPTURE
+#include "Cafe/OS/libs/vpad/vpad.h"
+#endif
 
 class PPCCodeHeap : public VHeap
 {
@@ -822,6 +825,10 @@ uint32 rpl_mapHLEImport(RPLModule* rplLoaderContext, const char* rplName, const 
 
 MPTR RPLLoader_FindRPLExport(RPLModule* rplLoaderContext, const char* symbolName, bool isData)
 {
+#ifdef CEMUX_PRIVATE_DRC_CAPTURE
+	if(!isData&&vpad::PreparePrivateIrExport(rplLoaderContext->moduleName2,symbolName))
+		return rpl_mapHLEImport(rplLoaderContext,rplLoaderContext->moduleName2.c_str(),symbolName,true);
+#endif
 	if (isData)
 	{
 		cemu_assert_debug(false);
@@ -869,6 +876,10 @@ MPTR _findHLEExport(RPLModule* rplLoaderContext, RPLSharedImportTracking* shared
 
 uint32 RPLLoader_FindModuleExport(RPLModule* rplLoaderContext, bool isData, const char* exportName)
 {
+#ifdef CEMUX_PRIVATE_DRC_CAPTURE
+	if(!isData&&vpad::PreparePrivateIrExport(rplLoaderContext->moduleName2,exportName))
+		return rpl_mapHLEImport(rplLoaderContext,rplLoaderContext->moduleName2.c_str(),exportName,true);
+#endif
 	if (isData == false)
 	{
 		// find function export

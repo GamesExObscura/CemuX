@@ -2,6 +2,7 @@
 #include "LiveDrcPreview.h"
 #ifdef CEMUX_PRIVATE_DRC_ALLY
 #include "AllyLan.h"
+#include "LocalFrames.h"
 #include "LinkAmiibo.h"
 #include "LinkMic.h"
 #ifdef CEMUX_ALLY_CAMERA
@@ -80,6 +81,16 @@ struct AudioTap {
             head=(head+pcm.size())%ring.size(); count-=pcm.size(); ++queued;
         }
     }
+    bool Direct(ally::Host& host,bool rumble) {
+        std::array<std::uint8_t,ally::PcmBytes+1> packet{};
+        std::unique_lock guard(lock,std::try_to_lock);
+        if(!guard||!active||count<PacketSamples)return false;
+        packet[0]=rumble?8:0;
+        for(unsigned i=0;i<PacketSamples;++i){const auto value=std::uint16_t(ring[(head+i)%ring.size()]);
+            packet[1+2*i]=std::uint8_t(value);packet[2+2*i]=std::uint8_t(value>>8);}
+        head=(head+PacketSamples)%ring.size();count-=PacketSamples;
+        guard.unlock();host.Publish(ally::Type::Audio,packet);++queued;return true;
+    }
 };
 // The AX tap never owns a preview pointer. Shutdown can safely race with a producer.
 AudioTap s_audio;
@@ -124,6 +135,24 @@ struct Source final : BridgeMediaSource {
         frame.captured=stamp;
         ++accepted;
         return true;
+    }
+    unsigned directFrames{},directAudio{};std::atomic_uint codecJobs{};
+    void Direct(doubleshot::local_frame::Writer& writer,ally::Host& host,std::uint64_t now){
+#ifdef CEMUX_ALLY_DOUBLE_SHOT_TUNED
+        const auto route=home_stream::host.load();
+        if(route!=audioRoute){s_audio.Stop(false);s_audio.Resume();audioRoute=route;routeDrcSeen=0;}
+        if(route){
+            const auto drc=route->view->drcNonzero.load(std::memory_order_relaxed);
+            appletDrcNonzero+=drc-routeDrcSeen;routeDrcSeen=drc;
+            std::array<std::int16_t,home_stream::Shared::AudioSamples> pcm;
+            while(route->view->ReadAudio(pcm)){++appletAudioBlocks;appletAudioNonzero+=std::any_of(pcm.begin(),pcm.end(),[](auto v){return v!=0;});s_audio.Submit(pcm);}
+        }
+#endif
+        if(s_audio.Direct(host,live_input::MotorOn()))++directAudio;
+        std::unique_lock guard(lock,std::try_to_lock);
+        if(!guard||!input)return;
+        if(input->captured>now||now-input->captured>SourceAgeUs){input.reset();++skipped;return;}
+        if(writer.Push(input->pixels,input->captured)){input.reset();++directFrames;}
     }
     void Feed(MediaWorker& worker,std::uint64_t now) override {
         if (failed) throw std::runtime_error("Live encoder failed");
@@ -194,6 +223,7 @@ struct Source final : BridgeMediaSource {
                 refresh=!clean_at || stamp<clean_at || stamp-clean_at>=1000000;
 #endif
                 auto coded=EncodeNativeVideo(*codec,working->ticket,working->frame.pixels,refresh);
+                ++codecJobs;
                 if (coded.coded.record.idr) clean_at=working->ticket.captured_us;
                 { std::lock_guard guard(lock); result.emplace(std::move(coded)); encoding=false; }
             }
@@ -501,6 +531,25 @@ struct LiveDrcPreview::Impl {
         target(n,game_audio,faults),source(game_audio,bidirectional,!lan.empty()),bidi(bidirectional),lan_dir(lan),
         pump([this]{Drive();}) {}
     ~Impl() { stop=true; if (pump.joinable()) pump.join(); }
+    bool RunDirect(ally::Host& host,doubleshot::local_frame::Writer& writer){
+        // This negotiated local-raw route belongs to the physical GamePad.
+        // Shader/asset workers must not starve its audio and frame handoff.
+        struct PumpPriority {int before=GetThreadPriority(GetCurrentThread());
+            PumpPriority(){SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);}
+            ~PumpPriority(){SetThreadPriority(GetCurrentThread(),before);}} priority;
+        const auto token=Token+host.Connections();
+        if(!live_input::Begin(token))throw std::runtime_error("Local frame input binding failed");
+        try{
+            while(!stop&&host.Ready()&&writer.Alive()){
+                host.Poll(false);
+                const auto report=host.TakeInput();
+                if(!report.empty()&&!live_input::RemoteReport(report))throw std::runtime_error("Local frame input report rejected");
+                source.Direct(writer,host,HostTimeSource{}.Now());
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }catch(...){live_input::Disconnect();live_input::Release();throw;}
+        live_input::Disconnect();return live_input::Release();
+    }
     bool RunLeg(unsigned leg,unsigned network_generation=0) {
             const bool network=network_generation!=0;
             const auto token=Token+(network?network_generation:leg);
@@ -622,7 +671,17 @@ struct LiveDrcPreview::Impl {
             host.Poll(true);
             if (host.Ready()) {
                 s_audio.Resume();
-                if (!RunLeg(0,host.Connections())) throw std::runtime_error("LAN session did not drain");
+                doubleshot::local_frame::Token token{};doubleshot::local_frame::Writer local;
+                bool direct=false;
+                if(host.LocalFrameNonce(token)){
+                    const auto deadline=doubleshot::local_frame::Now()+150000;
+                    while(!stop&&host.Ready()&&doubleshot::local_frame::Now()<deadline){
+                        if(local.Start(token)){direct=true;break;}
+                        host.Poll(false);std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    }
+                }
+                if(direct){if(!RunDirect(host,local))throw std::runtime_error("Local frame input did not release");++pairs;}
+                else if (!RunLeg(0,host.Connections())) throw std::runtime_error("LAN session did not drain");
                 host.Drop();
                 link_mic::HostBuffer.Clear();
                 s_audio.Stop(false);
@@ -636,6 +695,7 @@ struct LiveDrcPreview::Impl {
                     <<"\nlan_peer_closes="<<host.PeerCloses()<<"\nlan_peak_input_gap_us="<<host.PeakInputGap()
                     <<"\nlan_receiver_refresh_requests="<<host.RefreshRequests()
                     <<"\nlan_test_delayed_pongs="<<host.TestDelayedPongs()<<"\nlan_test_dropped_frames="<<host.TestDroppedFrames()<<'\n';
+                out<<"local_raw_frames="<<source.directFrames<<"\nlocal_raw_audio="<<source.directAudio<<"\nvideo_codec_jobs="<<source.codecJobs.load()<<'\n';
 #ifdef CEMUX_ALLY_DOUBLE_SHOT_TUNED
                 out<<"lan_input_gaps_over_30ms="<<host.InputGaps30()<<"\nlan_input_gaps_over_120ms="<<host.InputGaps120()
                     <<"\nlan_home_audio_blocks="<<source.appletAudioBlocks<<"\nlan_home_audio_nonzero_blocks="<<source.appletAudioNonzero

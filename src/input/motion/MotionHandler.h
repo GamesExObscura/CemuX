@@ -10,7 +10,7 @@ public:
 	void processMotionSample(
 		float deltaTime,
 		float gx, float gy, float gz,
-		float accx, float accy, float accz)
+		float accx, float accy, float accz, bool gyroAlreadyCalibrated = false)
 	{
 		m_gyro[0] = gx;
 		m_gyro[1] = gy;
@@ -22,7 +22,12 @@ public:
 		m_acc[1] = accy;
 		m_acc[2] = accz;
 		// integrate acc and gyro samples into IMU
-		m_imu.updateIMU(deltaTime, gx, gy, gz, accx, accy, accz);
+		if (gyroAlreadyCalibrated && !m_physicalInitialized)
+		{
+			m_imu.alignToGravity(accx, accy, accz);
+			m_physicalInitialized = true;
+		}
+		m_imu.updateIMU(deltaTime, gx, gy, gz, accx, accy, accz, !gyroAlreadyCalibrated);
 
 		// get orientation from IMU
 		m_orientation[0] = _radToOrientation(-m_imu.getYawRadians()) - 0.50f;
@@ -60,6 +65,7 @@ private:
 	}
 
 	MahonySensorFusion m_imu;
+	bool m_physicalInitialized{};
 	// state
 	float m_gyro[3]{};
 	float m_acc[3]{};

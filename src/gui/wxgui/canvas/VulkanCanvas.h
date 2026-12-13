@@ -19,5 +19,6 @@ public:
 private:
 
 	void OnPaint(wxPaintEvent& event);
+	void OnEraseBackground(wxEraseEvent& event);
 	void OnResize(wxSizeEvent& event);
 };

@@ -3,6 +3,7 @@
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 #include "Cafe/HW/Latte/Core/LatteTexture.h"
 #include "Cafe/HW/Latte/Core/WatchDogsMipRelation.h"
+#include "Cafe/OS/libs/coreinit/HomeSession.h"
 
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "Cafe/HW/Latte/LatteAddrLib/LatteAddrLib.h"
@@ -14,6 +15,21 @@
 
 namespace
 {
+	// Only the MK8 GamePad tail-overlap relations below have a nonzero
+	// source slice. Keep this private extension out of the shared relation ABI.
+	std::unordered_map<const LatteTextureRelation*, sint32> s_marioKartRelationSubSlices;
+
+	bool IsMarioKartGamePadLighting(const LatteTexture* texture)
+	{
+		return CafeSystem::GetForegroundTitleId() == 0x000500001010ec00ull &&
+			CafeSystem::GetForegroundTitleVersion() == 81 &&
+			CafeSystem::GetRPXHashUpdated() == 0xcc0c4c33 &&
+			texture->format == Latte::E_GX2SURFFMT::R11_G11_B10_FLOAT &&
+			(texture->width == 16 || texture->width == 32) && texture->height == texture->width &&
+			texture->depth <= 6 && texture->mipLevels <= 2 &&
+			coreinit::NativeHomeSession::UsesPhysicalGamePad();
+	}
+
 	bool IsSplitShadowAtlas(const LatteTexture* texture)
 	{
 		const bool lego = texture->width == 960 && texture->pitch == 960 && texture->height == 3840 &&
@@ -585,6 +601,12 @@ void LatteTexture_UpdateTextureFromDynamicChanges(LatteTexture* texture)
 	{
 		LatteTexture* baseTexture = texRel->baseTexture;
 		LatteTexture* subTexture = texRel->subTexture;
+		sint32 subSliceStart = 0;
+		if (!s_marioKartRelationSubSlices.empty())
+		{
+			const auto it = s_marioKartRelationSubSlices.find(texRel);
+			if (it != s_marioKartRelationSubSlices.end()) subSliceStart = it->second;
+		}
 		for (sint32 cMipIndex = 0; cMipIndex < texRel->mipCount; cMipIndex++)
 		{
 			sint32 mipSliceCount = texRel->sliceCount;
@@ -597,13 +619,13 @@ void LatteTexture_UpdateTextureFromDynamicChanges(LatteTexture* texture)
 			for (sint32 cSliceIndex = 0; cSliceIndex < mipSliceCount; cSliceIndex++)
 			{
 				LatteTextureSliceMipInfo* baseSliceMipInfo = baseTexture->sliceMipInfo + baseTexture->GetSliceMipArrayIndex(texRel->baseSliceIndex + cSliceIndex, texRel->baseMipIndex + cMipIndex);
-				LatteTextureSliceMipInfo* subSliceMipInfo = subTexture->sliceMipInfo + subTexture->GetSliceMipArrayIndex(cSliceIndex, cMipIndex);
+				LatteTextureSliceMipInfo* subSliceMipInfo = subTexture->sliceMipInfo + subTexture->GetSliceMipArrayIndex(subSliceStart + cSliceIndex, cMipIndex);
 				if (texture == baseTexture)
 				{
 					// baseTexture is target texture
 					if (baseSliceMipInfo->lastDynamicUpdate < subSliceMipInfo->lastDynamicUpdate)
 					{
-						LatteTexture_SyncSlice(subTexture, cSliceIndex, cMipIndex, baseTexture, texRel->baseSliceIndex + cSliceIndex, texRel->baseMipIndex + cMipIndex);
+						LatteTexture_SyncSlice(subTexture, subSliceStart + cSliceIndex, cMipIndex, baseTexture, texRel->baseSliceIndex + cSliceIndex, texRel->baseMipIndex + cMipIndex);
 						baseSliceMipInfo->lastDynamicUpdate = subSliceMipInfo->lastDynamicUpdate;
 						if(subTexture->isUpdatedOnGPU)
 							texture->isUpdatedOnGPU = true;
@@ -614,7 +636,7 @@ void LatteTexture_UpdateTextureFromDynamicChanges(LatteTexture* texture)
 					// subTexture is target texture
 					if (subSliceMipInfo->lastDynamicUpdate < baseSliceMipInfo->lastDynamicUpdate)
 					{
-						LatteTexture_SyncSlice(baseTexture, texRel->baseSliceIndex + cSliceIndex, texRel->baseMipIndex + cMipIndex, subTexture, cSliceIndex, cMipIndex);
+						LatteTexture_SyncSlice(baseTexture, texRel->baseSliceIndex + cSliceIndex, texRel->baseMipIndex + cMipIndex, subTexture, subSliceStart + cSliceIndex, cMipIndex);
 						subSliceMipInfo->lastDynamicUpdate = baseSliceMipInfo->lastDynamicUpdate;
 						if (baseTexture->isUpdatedOnGPU)
 							texture->isUpdatedOnGPU = true;
@@ -710,6 +732,7 @@ void LatteTexture_TrackTextureRelation(LatteTexture* texture1, LatteTexture* tex
 	{
 		sint32 baseSliceIndex;
 		sint32 baseMipIndex;
+		sint32 subSliceIndex = 0;
 		if (texture1->physAddress == texture2->physAddress)
 		{
 			baseSliceIndex = 0;
@@ -719,7 +742,30 @@ void LatteTexture_TrackTextureRelation(LatteTexture* texture1, LatteTexture* tex
 		{
 			if (LatteTexture_GetSubtextureSliceAndMip(texture1, texture2, &baseSliceIndex, &baseMipIndex) == false)
 			{
-				return;
+				// After a course reallocates its lightmaps, the last faces of an
+				// older image can back the first faces of a newer image or mip.
+				// The older image's start lies outside the newer allocation, so
+				// the ordinary whole-subtexture lookup cannot track this overlap.
+				bool found = false;
+				if (IsMarioKartGamePadLighting(texture1) && IsMarioKartGamePadLighting(texture2) &&
+					texture1->swizzle == texture2->swizzle && texture1->format == texture2->format)
+				{
+					for (sint32 mip = 0; mip < texture1->mipLevels && !found; ++mip)
+					{
+						if (texture1->GetMipWidth(mip) != texture2->width || texture1->GetMipHeight(mip) != texture2->height)
+							continue;
+						for (sint32 slice = 0; slice < texture1->GetMipDepth(mip) && !found; ++slice)
+							for (sint32 sub = 1; sub < texture2->depth; ++sub)
+							{
+								const auto* a = texture1->GetSliceMipArrayEntry(slice, mip);
+								const auto* b = texture2->GetSliceMipArrayEntry(sub, 0);
+								if (a->addrStart != b->addrStart || a->addrEnd != b->addrEnd || a->pitch != b->pitch || a->tileMode != b->tileMode)
+									continue;
+								baseMipIndex = mip; baseSliceIndex = slice; subSliceIndex = sub; found = true; break;
+							}
+					}
+				}
+				if (!found) return;
 			}
 		}
 		sint32 sharedMipLevels = 1;
@@ -734,7 +780,7 @@ void LatteTexture_TrackTextureRelation(LatteTexture* texture1, LatteTexture* tex
 		// calculate compatible depth range
 		sint32 baseRemainingDepth = texture1->GetMipDepth(baseMipIndex) - baseSliceIndex;
 		cemu_assert_debug(baseRemainingDepth >= 0);
-		sint32 compatibleDepthRange = std::min(baseRemainingDepth, texture2->depth);
+		sint32 compatibleDepthRange = std::min(baseRemainingDepth, texture2->depth - subSliceIndex);
 		cemu_assert_debug(compatibleDepthRange > 0);
 
 		// create association
@@ -749,6 +795,13 @@ void LatteTexture_TrackTextureRelation(LatteTexture* texture1, LatteTexture* tex
 		rel->yOffset = 0; // todo
 		texture1->list_compatibleRelations.push_back(rel);
 		texture2->list_compatibleRelations.push_back(rel);
+		if (subSliceIndex)
+		{
+			s_marioKartRelationSubSlices.emplace(rel, subSliceIndex);
+			if (std::getenv("DOUBLE_SHOT_MK8_LIGHT_TRACE"))
+				cemuLog_log(LogType::Force, "[MK8:LIGHT-TAIL] base={:08x} mip={} slice={} alias={:08x} aliasSlice={} count={}",
+					texture1->physAddress, baseMipIndex, baseSliceIndex, texture2->physAddress, subSliceIndex, compatibleDepthRange);
+		}
 		if (watchDogs && baseMipIndex > 0 && texture1->physAddress > texture2->physAddress)
 		{
 			static unsigned logged = 0;
@@ -883,6 +936,7 @@ void LatteTexture_DeleteTextureRelations(LatteTexture* texture)
 		LatteTextureRelation* rel = texture->list_compatibleRelations[0];
 		rel->baseTexture->list_compatibleRelations.erase(std::find(rel->baseTexture->list_compatibleRelations.begin(), rel->baseTexture->list_compatibleRelations.end(), rel));
 		rel->subTexture->list_compatibleRelations.erase(std::find(rel->subTexture->list_compatibleRelations.begin(), rel->subTexture->list_compatibleRelations.end(), rel));
+		s_marioKartRelationSubSlices.erase(rel);
 		free(rel);
 	}
 	texture->list_compatibleRelations.clear();

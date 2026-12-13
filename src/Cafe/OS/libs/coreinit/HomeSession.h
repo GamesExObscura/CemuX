@@ -14,6 +14,7 @@ namespace coreinit::NativeHomeSession
 	bool KeepsGameAudioTimeline();
 	bool IsGameAudioQuiescent();
 	bool IsHelperStartup();
+	bool UsesPhysicalGamePad();
 	std::uint64_t GetHelperTimerFrequency();
 	void SetCloseToWiiUMenu(bool enabled);
 	void Initialize();

@@ -1,3 +1,11 @@
+# CemuX v1.3.0 (Windows x64)
+
+- GamePad pairing, automatic connection, touch, microphone, camera, rumble, motion, physical amiibo read/write and digital figures.
+- Native HOME appears on both the TV and the GamePad.
+- Fixed Double Shot controller remapping, saved-host connections and reconnect behavior.
+
+See [GAMEPAD-EDITION.md](GAMEPAD-EDITION.md) for setup. **Physical amiibo writes pause emulation for several seconds. Keep the figure still until the game confirms completion; moving it early can corrupt its data** ([details](AMIIBO-WRITING.md)). Handheld PC functions are preserved. The DSi camera and Fit Meter IR bridge still need hardware confirmation.
+
 # CemuX v1.2.1 Update (Windows x64)
 
 - Added a **Pair Wii Remote (SYNC)** button in Input Settings for USB Bluetooth passthrough. It searches for 30 seconds with long scans; press the red SYNC button on the remote while it searches.

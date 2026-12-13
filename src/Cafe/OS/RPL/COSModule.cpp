@@ -100,5 +100,11 @@ std::span<COSModule*> GetCOSModules()
 		ntag::GetModule(),
 		nfc::GetModule(),
 	};
+#ifdef CEMUX_PRIVATE_DRC_CAPTURE
+	// Preserve the accepted module list in Handheld PC mode. These two
+	// additional IR modules belong only to physical GamePad setup.
+	static std::vector<COSModule*> gamepadModules=[](){auto modules=s_cosModules;modules.push_back(vpad::GetIrdaModule());modules.push_back(vpad::GetVpadbaseModule());return modules;}();
+	if(vpad::PrivateIrEnabled())return gamepadModules;
+#endif
 	return s_cosModules;
 }

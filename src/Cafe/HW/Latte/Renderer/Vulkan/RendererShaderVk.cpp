@@ -8,6 +8,7 @@
 #include "util/highresolutiontimer/HighResolutionTimer.h"
 #include "Cemu/FileCache/FileCache.h"
 #include "StarFoxNativeDepth.h"
+#include "MarioKartOpaqueAlpha.h"
 #include "RevelationsVulkanTiming.h"
 #include "RevelationsPipelinePreparation.h"
 #include "Common/FileStream.h"
@@ -214,6 +215,19 @@ private:
 RendererShaderVk::RendererShaderVk(ShaderType type, uint64 baseHash, uint64 auxHash, bool isGameShader, bool isGfxPackShader, const std::string& glslCode)
 	: RendererShader(type, baseHash, auxHash, isGameShader, isGfxPackShader), m_glslCode(glslCode)
 {
+	m_marioKartPrecisePosition = isGameShader && !isGfxPackShader && type!=ShaderType::kFragment &&
+		StarFoxNativeDepth::MarioKartPrecisePositions();
+	if(!std::getenv("DOUBLE_SHOT_MK8_LEGACY_ALPHA") && MarioKartOpaqueAlpha::Enabled(
+        StarFoxNativeDepth::physicalModeAtDeviceStart,!GraphicPack2::GetActiveGraphicPacks().empty(),
+        CafeSystem::GetForegroundTitleId(),CafeSystem::GetForegroundTitleVersion(),CafeSystem::GetRPXHashUpdated(),
+        type==ShaderType::kFragment,isGameShader,isGfxPackShader))
+    {
+        m_marioKartOpaqueAlpha=MarioKartOpaqueAlpha::Apply(m_glslCode);
+        if(m_marioKartOpaqueAlpha){
+            static std::atomic_uint logged{0};
+            if(logged.fetch_add(1)<8)cemuLog_log(LogType::Force,"MK8 opaque alpha .27: shader={:016x}_{:016x}; GEQUAL reference 1.0 only",m_baseHash,m_auxHash);
+        }
+    }
 	if (RevelationsPipelinePreparation::RuntimeEnabled()) m_preparationSource = glslCode;
 	if (std::getenv("CEMU_RE_VK_SOURCE_AUDIT") && isGameShader && !isGfxPackShader && RevelationsVulkanTiming::RuntimeEnabled())
 	{
@@ -305,7 +319,8 @@ void RendererShaderVk::CompileInternal(bool isRenderThread)
 		cemu_assert_debug(m_baseHash != 0);
 		uint64 h1, h2;
 		GenerateShaderPrecompiledCacheFilename(m_type, m_baseHash, m_auxHash, h1, h2);
-		StarFoxNativeDepth::SaltShaderKey(h2);
+		StarFoxNativeDepth::SaltShaderKey(h2,m_marioKartPrecisePosition);
+		h2=MarioKartOpaqueAlpha::ShaderKey(h2,m_marioKartOpaqueAlpha);
 		std::vector<uint8> cacheFileData;
 		if (s_spirvCache->GetFile({ h1, h2 }, cacheFileData))
 		{
@@ -401,6 +416,14 @@ void RendererShaderVk::CompileInternal(bool isRenderThread)
 	//auto beginTime = benchmarkTimer_start();
 
 	GlslangToSpv(*Program.getIntermediate(state), spirvBuffer, &logger, &spvOptions);
+	if(m_marioKartPrecisePosition)
+	{
+		if(!MarioKartPositionPrecision::Apply(spirvBuffer))
+			throw std::runtime_error("Invalid MK8 position shader SPIR-V");
+		static std::atomic_uint logged{};
+		if(logged.fetch_add(1,std::memory_order_relaxed)<8)
+			cemuLog_log(LogType::Force,"MK8 position precision .26: shader={:016x}_{:016x} no-contraction/invariant position enabled",m_baseHash,m_auxHash);
+	}
 
 	//double timeDur = benchmarkTimer_stop(beginTime);
 	//forceLogRemoveMe_printf("Shader GLSL-to-SPIRV compilation took %lfms Size %08x", timeDur, spirvBuffer.size()*4);
@@ -410,7 +433,8 @@ void RendererShaderVk::CompileInternal(bool isRenderThread)
 	{
 		uint64 h1, h2;
 		GenerateShaderPrecompiledCacheFilename(m_type, m_baseHash, m_auxHash, h1, h2);
-		StarFoxNativeDepth::SaltShaderKey(h2);
+		StarFoxNativeDepth::SaltShaderKey(h2,m_marioKartPrecisePosition);
+		h2=MarioKartOpaqueAlpha::ShaderKey(h2,m_marioKartOpaqueAlpha);
 		s_spirvCache->AddFile({ h1, h2 }, (const uint8*)spirvBuffer.data(), spirvBuffer.size() * sizeof(uint32));
 	}
 

@@ -7,6 +7,7 @@ class VulkanRenderer;
 namespace PrivateDrcCapture
 {
 void Observe(LatteTextureView* view, bool osScreen);
+void ObserveTv();
 void Poll();
 void Finish(VulkanRenderer& renderer);
 }

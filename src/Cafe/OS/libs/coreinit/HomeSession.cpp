@@ -33,6 +33,7 @@
 #ifdef CEMUX_PRIVATE_CAFEPAD_HOME
 #include "CafePadHomeStream.h"
 #include "LiveDrcInput.h"
+#include "PrivateGamePadHost.h"
 #endif
 
 namespace coreinit
@@ -57,6 +58,7 @@ namespace coreinit::NativeHomeSession
 		HWND s_cafePadHiddenWindow{};
 		void UpdateLocalPad(bool remote)
 		{
+			remote = remote || UsesPhysicalGamePad();
 			if (s_cafePadRemote.exchange(remote) == remote || !wxTheApp) return;
 			wxTheApp->CallAfter([] {
 				auto* main = dynamic_cast<MainWindow*>(wxTheApp->GetTopWindow());
@@ -160,6 +162,10 @@ namespace coreinit::NativeHomeSession
 			SurfaceLayout layout{CaptureSurface(info.canvas_main, info.window_main), CaptureSurface(info.canvas_pad, info.window_pad)};
 #ifdef CEMUX_PRIVATE_CAFEPAD_HOME
 			if (s_cafePadRemote.load()) layout.pad = {};
+			// A physical GamePad must not require a visible desktop TV window.
+			const bool physical=UsesPhysicalGamePad();
+			if(physical)layout.pad={}; // Physical GamePad replaces only the PC pad mirror, not TV HOME.
+			Store(s_shared->reserved,physical?(layout.tv.Valid()?2u:3u):0u);
 #endif
 			if (previousDpi) SetThreadDpiAwarenessContext(previousDpi);
 			SurfaceLayout old; std::uint32_t sequence{};
@@ -177,7 +183,11 @@ namespace coreinit::NativeHomeSession
 			const auto ownerPid = s_shared ? s_shared->ownerPid : 0;
 			const auto activationTick = s_shared ? std::atomic_ref(s_shared->activationTick).load() : 0;
 			const auto activation = s_shared ? Load(s_shared->activation) : 0;
-			wxTheApp->CallAfter([visible, activate, layout, ownerPid, activationTick, activation] {
+			bool physicalOnly=false;
+#ifdef CEMUX_PRIVATE_CAFEPAD_HOME
+			physicalOnly=visible&&s_shared&&(Load(s_shared->reserved)&1u)&&bool(gamepad::home_stream::applet.load());
+#endif
+			wxTheApp->CallAfter([visible, activate, layout, ownerPid, activationTick, activation,physicalOnly] {
 				if (visible && s_componentRetiring.load()) return;
 				auto* main = dynamic_cast<MainWindow*>(wxTheApp->GetTopWindow());
 				if (!main) return;
@@ -200,10 +210,21 @@ namespace coreinit::NativeHomeSession
 					if (previousDpi) SetThreadDpiAwarenessContext(previousDpi);
 				};
 				place(main, layout.tv); place(main->GetPadView(), layout.pad);
-				if (visible && IsWindowVisible(static_cast<HWND>(main->GetHandle())) &&
+				if(visible&&!physicalOnly&&s_shared&&(Load(s_shared->reserved)&2u))
+					cemuLog_log(LogType::Force,"HOME window policy: routing=tv+physical tv_visible={} pad_mirror_visible={}",
+						IsWindowVisible(static_cast<HWND>(main->GetHandle()))!=FALSE,
+						main->GetPadView()&&main->GetPadView()->IsShown());
+				if(physicalOnly){
+					s_shownActivation=activation;
+					cemuLog_log(LogType::Force,"HOME window policy: physical=1 main_visible={} pad_visible={} fullscreen={}",
+						IsWindowVisible(static_cast<HWND>(main->GetHandle()))!=FALSE,
+						main->GetPadView()&&main->GetPadView()->IsShown(),WindowSystem::IsFullScreen());
+					cemuLog_log(LogType::Force,"HOME timing: native GamePad HOME ready without showing PC windows {} ms after request",GetTickCount64()-activationTick);
+				}
+				else if (visible && IsWindowVisible(static_cast<HWND>(main->GetHandle())) &&
 					(!layout.pad.Valid() || (main->GetPadView() && IsWindowVisible(static_cast<HWND>(main->GetPadView()->GetHandle())))))
 					s_shownActivation = activation;
-				if (visible && activate)
+				if (visible && activate&&!physicalOnly)
 				{
 					main->Raise(); main->SetFocus();
 					cemuLog_log(LogType::Force, "HOME timing: native windows shown {} ms after HOME request (not a presented-frame measurement)", GetTickCount64() - activationTick);
@@ -623,6 +644,13 @@ namespace coreinit::NativeHomeSession
 		return (HomeMenuProtocol::IsHomeMenuTitle(CafeSystem::GetForegroundTitleId()) || HomeMenuProtocol::IsManualTitle(CafeSystem::GetForegroundTitleId())) && !Environment(L"CEMU_HOME_SESSION").empty();
 	}
 	bool IsHelperStartup() { return !Environment(L"CEMU_HOME_SESSION").empty(); }
+	bool UsesPhysicalGamePad() {
+#ifdef CEMUX_PRIVATE_CAFEPAD_HOME
+		return gamepad::live_input::PhysicalRemoteAttached() || doubleshot::desktop::Enabled(0);
+#else
+		return false;
+#endif
+	}
 
 	bool IsConfigured() { return s_parent || s_child; }
 	bool RequestInputSettings() { return s_child && SendRemoteCommand(RemoteCommand{RemoteCommandType::InputSettings}); }
@@ -1010,7 +1038,7 @@ namespace coreinit::NativeHomeSession
 				cemuLog_log(LogType::Force, "HOME transition: native window handoff timed out; recovering retained game");
 			}
 		}
-		if (s_phase == Phase::Home && !s_handoffPending && Load(s_shared->shown)) PrepareOtherApplet();
+		if (s_phase == Phase::Home && !s_handoffPending && Load(s_shared->shown) && !UsesPhysicalGamePad()) PrepareOtherApplet();
 		const auto rawButtons = ReadButtons();
 		const auto rawPadButtons = ReadButtons(true);
 		const auto padButtons = s_padComponentInput.Filter(rawPadButtons);
@@ -1058,7 +1086,11 @@ namespace coreinit::NativeHomeSession
 			if (KeepsGameAudioTimeline()) NbaMovieResumeTime::recovery.Suspend(OSGetTime());
 			CaptureLayout();
 			SurfaceLayout layout; std::uint32_t sequence{};
-			if (!NbaHomeCheck::scenario.Requested() && (!ReadLayout(*s_shared, layout, sequence) || !layout.tv.Valid()))
+			bool physicalOnly=false;
+#ifdef CEMUX_PRIVATE_CAFEPAD_HOME
+			physicalOnly=gamepad::live_input::PhysicalRemoteAttached()&&s_cafePadChannel;
+#endif
+			if (!NbaHomeCheck::scenario.Requested() && (!ReadLayout(*s_shared, layout, sequence) || (!layout.tv.Valid()&&!physicalOnly)))
 			{
 				if (now - s_phaseStart > std::chrono::seconds(10)) s_phase = Phase::Resume;
 				return;
@@ -1175,6 +1207,7 @@ namespace coreinit::NativeHomeSession
 	bool IsGameAudioQuiescent() { return false; }
 	bool KeepsGameAudioTimeline() { return false; }
 	bool IsHelperStartup() { return false; }
+	bool UsesPhysicalGamePad() { return false; }
 	std::uint64_t GetHelperTimerFrequency() { return 0; }
 	void SetCloseToWiiUMenu(bool) {}
 	void Initialize() {}

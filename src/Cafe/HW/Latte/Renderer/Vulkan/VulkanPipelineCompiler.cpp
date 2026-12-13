@@ -510,7 +510,8 @@ void PipelineCompiler::InitRasterizerState(const LatteContextRegister& latteRegi
 	const auto& clipState = WatchDogsCachedState::Select((WatchDogsCachedState::Matches(CafeSystem::GetForegroundTitleId(),
 		CafeSystem::GetForegroundTitleVersion(), CafeSystem::GetRPXHashUpdated()) ||
 		RevelationsCachedState::Matches(CafeSystem::GetForegroundTitleId(),
-		CafeSystem::GetForegroundTitleVersion(), CafeSystem::GetRPXHashUpdated())), latteRegister, LatteGPUState.contextNew);
+		CafeSystem::GetForegroundTitleVersion(), CafeSystem::GetRPXHashUpdated()) ||
+		StarFoxNativeDepth::MarioKartCapturedPipeline()), latteRegister, LatteGPUState.contextNew);
 	// Preserve guest clip coordinates instead of rounding z through (z + w) / 2.
 	static const VkPipelineViewportDepthClipControlCreateInfoEXT nativeDepthClip{
 		VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT, nullptr, VK_TRUE};
@@ -751,8 +752,18 @@ void PipelineCompiler::InitDepthStencilState(const LatteContextRegister& latteRe
 	const bool corrected = (WatchDogsCachedState::Matches(CafeSystem::GetForegroundTitleId(),
 		CafeSystem::GetForegroundTitleVersion(), CafeSystem::GetRPXHashUpdated()) ||
 		RevelationsCachedState::Matches(CafeSystem::GetForegroundTitleId(),
-		CafeSystem::GetForegroundTitleVersion(), CafeSystem::GetRPXHashUpdated()));
+		CafeSystem::GetForegroundTitleVersion(), CafeSystem::GetRPXHashUpdated()) ||
+		StarFoxNativeDepth::MarioKartCapturedPipeline());
 	const auto& depthState = WatchDogsCachedState::Select(corrected, latteRegister, LatteGPUState.contextNew);
+	static const bool traceMarioKartPipeline = std::getenv("DOUBLE_SHOT_MK8_DEPTH_TRACE") != nullptr;
+	if(traceMarioKartPipeline && StarFoxNativeDepth::MarioKartPhysical())
+	{
+		static std::atomic_uint count{};
+		const auto captured = latteRegister.DB_DEPTH_CONTROL.getRawValue();
+		const auto used = depthState.DB_DEPTH_CONTROL.getRawValue();
+		if((captured != used || corrected) && count.fetch_add(1) < 24)
+			cemuLog_log(LogType::Force,"MK8 pipeline .24: captured={:08x} used={:08x} captured_state={}",captured,used,corrected);
+	}
 	// get depth control parameters
 	bool depthEnable = depthState.DB_DEPTH_CONTROL.get_Z_ENABLE();
 	auto depthFunc = depthState.DB_DEPTH_CONTROL.get_Z_FUNC();

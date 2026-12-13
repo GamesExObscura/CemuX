@@ -11,6 +11,7 @@
 #include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.h"
 #include "RevelationsPipelineStateAudit.h"
 #include <deque>
+#include <set>
 #include "util/helpers/StringBuf.h"
 #include <openssl/sha.h>
 
@@ -1829,6 +1830,24 @@ void VulkanRenderer::draw_execute(uint32 baseVertex, uint32 baseInstance, uint32
 	}
 
 	draw_setRenderPass();
+	// Opt-in, bounded native-title evidence for the private Mario Kart investigation.
+	static const bool traceMarioKartDepth = std::getenv("DOUBLE_SHOT_MK8_DEPTH_TRACE") != nullptr;
+	if (traceMarioKartDepth && CafeSystem::GetForegroundTitleId() == 0x000500001010ec00ull)
+	{
+		const auto& ctx = LatteGPUState.contextNew;
+		const auto* depth = m_state.activeFBO->depthBuffer.texture;
+		const auto hostFormat = depth ? static_cast<LatteTextureVk*>(depth->baseTexture)->GetFormat() : VK_FORMAT_UNDEFINED;
+		const std::array<uint32,9> key{LatteGPUState.contextRegister[mmPA_SU_POLY_OFFSET_DB_FMT_CNTL],
+			ctx.PA_CL_CLIP_CNTL.getRawValue(), ctx.PA_SU_SC_MODE_CNTL.getRawValue(),
+			ctx.PA_SU_POLY_OFFSET_FRONT_SCALE.getRawValue(),ctx.PA_SU_POLY_OFFSET_FRONT_OFFSET.getRawValue(),
+			ctx.PA_SU_POLY_OFFSET_CLAMP.getRawValue(),uint32(hostFormat),ctx.DB_DEPTH_CONTROL.getRawValue(),depth?uint32(depth->format):0};
+		static std::set<std::array<uint32,9>> seen;
+		if(seen.size()<64 && seen.insert(key).second)
+			cemuLog_log(LogType::Force,"MK8 depth .24: frame={} fmt_ctl={:08x} halfZ={} polygon={:08x} scale={} offset={} clamp={} host_format={} depth_ctl={:08x} guest_format={:04x}",
+				LatteGPUState.frameCounter,key[0],ctx.PA_CL_CLIP_CNTL.get_DX_CLIP_SPACE_DEF(),key[2],
+				ctx.PA_SU_POLY_OFFSET_FRONT_SCALE.get_SCALE(),ctx.PA_SU_POLY_OFFSET_FRONT_OFFSET.get_OFFSET(),
+				ctx.PA_SU_POLY_OFFSET_CLAMP.get_CLAMP(),key[6],key[7],key[8]);
+	}
 
 	if (m_state.currentPipeline != vkObjPipeline->GetPipeline())
 	{

@@ -65,6 +65,10 @@ private:
 
 	std::string m_glslCode;
 	std::string m_preparationSource;
+	// Keep compilation and cache lookup/write in the same mode even when an
+	// asynchronous compile finishes after Stop Game or a title switch.
+	bool m_marioKartPrecisePosition = false;
+	bool m_marioKartOpaqueAlpha = false;
 
 	void CreateVkShaderModule(std::span<uint32> spirvBuffer);
 

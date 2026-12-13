@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "input/api/GamePadLinkController.h"
 #include "input/GamePadLinkSession.h"
+#include "input/InputManager.h"
 #include "input/emulated/VPADController.h"
 #include <cstdlib>
 #include <fstream>
@@ -91,21 +92,33 @@ MotionSample GamePadLinkController::get_motion_sample()
 	std::scoped_lock lock(m_motion_mutex);
 	const auto sample = gamepad::live_input::ReadRemote();
 	if (!sample)
+	{
+		if (m_physical) { m_motion = {}; m_received_us = m_sequence = 0; }
 		return {};
+	}
 	const auto now = std::chrono::steady_clock::now();
-	if (sample->generation != m_generation)
+	if (sample->generation != m_generation || sample->physical != m_physical)
 	{
 		m_motion = {};
 		m_generation = sample->generation;
 		m_sequence = 0;
 		m_previous = now;
+		m_received_us = 0;
+		m_physical = sample->physical;
 	}
 	if (sample->sequence != m_sequence)
 	{
-		const float dt = std::clamp(std::chrono::duration<float>(now - m_previous).count(), 0.001f, 0.025f);
+		float dt = std::clamp(std::chrono::duration<float>(now - m_previous).count(), 0.001f, 0.025f);
+		if (sample->physical)
+		{
+			// Integrate elapsed report time, independently of guest polling jitter.
+			dt = m_received_us && sample->received_us > m_received_us ?
+				std::clamp(float(sample->received_us - m_received_us) / 1'000'000.0f, 0.001f, 0.1f) : 1.0f/120;
+		}
 		m_motion.processMotionSample(dt, sample->gyro[0], sample->gyro[1], sample->gyro[2],
-			sample->acceleration[0], sample->acceleration[1], sample->acceleration[2]);
+			sample->acceleration[0], sample->acceleration[1], sample->acceleration[2], sample->physical);
 		m_previous = now;
+		m_received_us = sample->received_us;
 		m_sequence = sample->sequence;
 	}
 	return m_motion.getMotionSample(false);
@@ -224,6 +237,59 @@ bool VerifyGamePadLinkProfile()
 		VPADStatus_t touch{};pad.ReadTouchOnly(touch);
 		if (touch.tpData.touch != kTpTouchOn || touch.tpData.x < 3970 || touch.tpData.y > 155) return false;
 		stage("profile check: receiver remap -> native GamePad A/touch calibration passed");
+	}
+	if (const auto directory = std::getenv("DOUBLE_SHOT_CEMU_PHYSICAL_REPORT_DIR"))
+	{
+		const auto report = [&](const char* name) {
+			std::ifstream file(std::filesystem::path(directory) / name, std::ios::binary);
+			return bool(file.read(reinterpret_cast<char*>(raw.data()), raw.size())) && RemoteReport(raw);
+		};
+		if (!report("physical-home.bin")) return false;
+		source->update_state();
+		if (!PhysicalRemoteAttached() || !pad.is_home_down() || source->get_state().buttons.GetButtonState(kButton16)) return false;
+		if (!report("physical-motion.bin") || !PhysicalRemoteAttached()) return false;
+		source->update_state();
+		const auto sample=ReadRemote();
+		if (!sample || sample->acceleration[2]<0.99f || sample->gyro[0]<1.30f || sample->gyro[0]>1.32f ||
+		    sample->gyro[1]>-1.30f || sample->gyro[1]<-1.32f || pad.is_home_down() || !pad.has_motion()) return false;
+		auto& manager=InputManager::instance();
+		struct StopInput { InputManager& value; ~StopInput(){value.Shutdown();} } stopInput{manager};
+		VPADStatus_t status{};pad.VPADRead(status,{});
+		if (!std::isfinite(float(status.gyroChange.x)) || std::abs(float(status.gyroChange.x))<0.01f ||
+		    !std::isfinite(float(status.accMagnitude)) || float(status.accMagnitude)<0.9f) return false;
+		stage("profile check: physical C5 raw HOME/IMU -> receiver report -> native HOME and guest VPAD motion passed");
+		std::ifstream traces(std::filesystem::path(directory)/"physical-motion-traces.bin",std::ios::binary);
+		for (unsigned scenario=0;scenario<8;++scenario)
+		{
+			unsigned axis{},frames{};float rate{};
+			if (!traces.read(reinterpret_cast<char*>(&axis),4) || !traces.read(reinterpret_cast<char*>(&rate),4) ||
+			    !traces.read(reinterpret_cast<char*>(&frames),4) || axis>2 || frames>600) return false;
+			WiiUMotionHandler fusion;
+			float worst=0;
+			for (unsigned frame=0;frame<=frames;++frame)
+			{
+				if (!traces.read(reinterpret_cast<char*>(raw.data()),raw.size()) || !RemoteReport(raw)) return false;
+				const auto input=ReadRemote();if (!input || !input->physical) return false;
+				fusion.processMotionSample(1.0f/120,input->gyro[0],input->gyro[1],input->gyro[2],
+					input->acceleration[0],input->acceleration[1],input->acceleration[2],input->physical);
+				auto motion=fusion.getMotionSample(false);
+				float matrix[9],change[3];motion.getVPADAttitudeMatrix(matrix);motion.getVPADGyroChange(change);
+				const float angle=rate*frame/120, c=std::cos(angle), s=std::sin(angle);
+				// Independently derived VPAD matrices for a level pad rotated about
+				// pitch, yaw and roll. Neutral is identity in the guest's basis.
+				const std::array<float,9> expected=axis==0?std::array<float,9>{1,0,0,0,c,-s,0,s,c}:
+					axis==1?std::array<float,9>{c,0,s,0,1,0,-s,0,c}:std::array<float,9>{c,s,0,-s,c,0,0,0,1};
+				for (unsigned i=0;i<9;++i){if (!std::isfinite(matrix[i])) return false;worst=std::max(worst,std::abs(matrix[i]-expected[i]));}
+				for (unsigned i=0;i<3;++i)
+				{
+					const float wanted=frame && i==axis?rate*(axis==2?1:-1)/(2*3.14159265359f):0;
+					if (std::abs(change[i]-wanted)>0.0001f) return false;
+				}
+			}
+			std::fprintf(stderr,"physical motion trace %u: axis=%u rate=%.5f frames=%u max_matrix_error=%.6f\n",scenario,axis,rate,frames,worst);
+			if (worst>0.015f) return false;
+		}
+		stage("profile check: +/-90-degree pitch/yaw/roll, slow yaw and stationary VPAD matrices passed");
 	}
 	return true;
 }

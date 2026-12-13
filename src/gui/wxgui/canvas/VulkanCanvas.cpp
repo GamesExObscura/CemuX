@@ -1,5 +1,7 @@
 #include "wxgui/canvas/VulkanCanvas.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
+#include "Cafe/OS/libs/coreinit/HomeSession.h"
+#include <wx/dcclient.h>
 
 #if ( BOOST_OS_LINUX || BOOST_OS_BSD ) && HAS_WAYLAND
 #include "wxgui/helpers/wxWayland.h"
@@ -12,6 +14,7 @@ VulkanCanvas::VulkanCanvas(wxWindow* parent, const wxSize& size, bool is_main_wi
 	: IRenderCanvas(is_main_window), wxWindow(parent, wxID_ANY, wxDefaultPosition, size, wxNO_FULL_REPAINT_ON_RESIZE | wxWANTS_CHARS)
 {
 	Bind(wxEVT_PAINT, &VulkanCanvas::OnPaint, this);
+	Bind(wxEVT_ERASE_BACKGROUND, &VulkanCanvas::OnEraseBackground, this);
 	Bind(wxEVT_SIZE, &VulkanCanvas::OnResize, this);
 #if __WXMSW__
 	MSWDisableComposited();
@@ -52,6 +55,7 @@ VulkanCanvas::VulkanCanvas(wxWindow* parent, const wxSize& size, bool is_main_wi
 VulkanCanvas::~VulkanCanvas()
 {
 	Unbind(wxEVT_PAINT, &VulkanCanvas::OnPaint, this);
+	Unbind(wxEVT_ERASE_BACKGROUND, &VulkanCanvas::OnEraseBackground, this);
 	Unbind(wxEVT_SIZE, &VulkanCanvas::OnResize, this);
 
 	if(!m_is_main_window)
@@ -64,6 +68,19 @@ VulkanCanvas::~VulkanCanvas()
 
 void VulkanCanvas::OnPaint(wxPaintEvent& event)
 {
+	if (coreinit::NativeHomeSession::UsesPhysicalGamePad())
+	{
+		// Vulkan owns these pixels. Validate Windows' invalid region without
+		// painting over the current swapchain image during activation/exposure.
+		wxPaintDC dc(this);
+	}
+}
+
+void VulkanCanvas::OnEraseBackground(wxEraseEvent& event)
+{
+	if (!coreinit::NativeHomeSession::UsesPhysicalGamePad())
+		event.Skip();
+	// Physical mode: retain the presented frame until Vulkan replaces it.
 }
 
 void VulkanCanvas::OnResize(wxSizeEvent& event)
