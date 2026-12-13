@@ -1,3 +1,9 @@
+# CemuX v1.3.1 (Windows x64)
+
+- Bundles DoubleShot GamePad Edition 1.1.0: the **Pair GamePad** button is removed from the physical GamePad menu, and **Reconnect** and **Return to game** are wider.
+- Pairing and re-sync stay in the emulator on the PC: **File > Double Shot > Set up/Pair... > GamePad**.
+- No firmware flash and no re-pairing is required. No other changes from v1.3.0.
+
 # CemuX v1.3.0 (Windows x64)
 
 - GamePad pairing, automatic connection, touch, microphone, camera, rumble, motion, physical amiibo read/write and digital figures.
