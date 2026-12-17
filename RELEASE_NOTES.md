@@ -1,3 +1,9 @@
+# CemuX v1.3.2 (Windows x64)
+
+- Fixed Double Shot sending the TV and GamePad screens to a GamePad that was not connected, which made the game unusable. Double Shot now starts **off**.
+- Added **Turn off Double Shot** to the setup dialog (**File > Double Shot > Set up/Pair...**). It restores normal controls and screens during play, with no confirmation and no game restart, and keeps your saved pairing.
+- Earlier Double Shot host codes and device selections are ignored. Choose **Handheld PC** (new IP and code) or **GamePad** once in each installation. A GamePad that was already paired keeps its pairing, and no firmware update is needed.
+
 # CemuX v1.3.1 (Windows x64)
 
 - Bundles DoubleShot GamePad Edition 1.1.0: the **Pair GamePad** button is removed from the physical GamePad menu, and **Reconnect** and **Return to game** are wider.

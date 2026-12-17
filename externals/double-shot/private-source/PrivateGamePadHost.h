@@ -7,6 +7,7 @@
 #include <shlobj.h>
 #include <wincrypt.h>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -43,7 +44,36 @@ inline bool AtomicWrite(const fs::path& path,const char* data,std::size_t size) 
     std::error_code ec;fs::remove(tmp,ec);return false;
 }
 inline fs::path ModePath(unsigned index){return Root()/(L"host-"+std::to_wstring(index)+L"-mode.txt");}
+// A receiver or a saved LAN key is not consent to host. Only an explicit
+// choice in this copy of CemuX enables automatic startup. The shared files
+// remain receiver-discovery records for already running, opted-in hosts.
+enum class CemuDevice { Off, Handheld, GamePad };
+// Fresh installs never import the legacy account-wide host or device choice.
+// Only an explicit setup in this installation can create either record.
+inline fs::path CemuDevicePath(){return ExeDir()/L"cemux-connection-mode.txt";}
+inline fs::path CemuCodePath(){return ExeDir()/L"cemux-connection.dpapi";}
+inline CemuDevice SavedCemuDevice() noexcept {
+    try {
+        const auto path=CemuDevicePath();
+        if(!fs::is_regular_file(path)||fs::file_size(path)>32)return CemuDevice::Off;
+        std::ifstream f(path);std::string mode,extra;
+        if((f>>mode)&&!(f>>extra)){
+            if(mode=="gamepad")return CemuDevice::GamePad;
+            if(mode=="handheld")return CemuDevice::Handheld;
+        }
+    }catch(...){}
+    return CemuDevice::Off;
+}
+inline std::atomic<CemuDevice> CemuSession{CemuDevice::Off};
+inline void SaveCemuDevice(CemuDevice choice) {
+    const std::string value=choice==CemuDevice::GamePad?"gamepad\n":
+                            choice==CemuDevice::Handheld?"handheld\n":"off\n";
+    if(!AtomicWrite(CemuDevicePath(),value.data(),value.size()))
+        throw std::runtime_error("Could not save Double Shot settings in this CemuX folder.");
+    CemuSession=choice;
+}
 inline bool Enabled(unsigned index) {
+    if(index==0)return CemuSession==CemuDevice::GamePad;
     std::ifstream f(ModePath(index));std::string mode;
     if(f>>mode)return mode=="gamepad";
     return fs::is_regular_file(Root()/L"gamepad-enabled.txt");

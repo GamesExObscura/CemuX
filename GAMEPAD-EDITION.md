@@ -1,3 +1,15 @@
+## Double Shot setup
+
+Double Shot starts **off**, so CemuX uses its normal controls and screens until you choose a device. This build ignores earlier host codes and device selections.
+
+Open **File > Double Shot > Set up/Pair...** and choose an option:
+
+- **Handheld PC** shows the host IP address and code for the Handheld PC app.
+- **GamePad** opens the receiver for a physical Wii U GamePad and C5. An already paired device can reconnect without a firmware update.
+- **Turn off Double Shot** restores normal controls and screens and keeps Double Shot off after you restart. It keeps your saved pairing.
+
+You can switch back to local controls during play, without a confirmation or a restart.
+
 # Set up a physical Wii U GamePad
 
 Hardware: a Wii U GamePad, Waveshare ESP32-C5-Zero, USB data cable, and a Windows x64 PC. Connect the C5 to the PC; its Wi-Fi link connects directly to the GamePad. The PC can use Ethernet. Keep the release folder extracted and together.

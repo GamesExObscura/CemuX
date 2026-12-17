@@ -123,7 +123,7 @@ void Convert(const uint8* rgba, const Frame& frame, std::span<uint8> yuv)
 class Recorder
 {
 public:
-	Recorder(const wchar_t* path, unsigned limit, bool live) : m_live(live),m_thread([this, dir = std::filesystem::path(path), limit, live] { Run(dir, limit, live); }) {}
+	Recorder(const wchar_t* path, unsigned limit, bool live) : m_live(live),m_thread([this, dir = std::filesystem::path(path), limit, live] { Run(dir, limit, live); m_ready=false; m_exited=true; }) {}
 #ifdef CEMUX_PRIVATE_CAFEPAD_HOME
 	explicit Recorder(gamepad::home_stream::Channel applet) : m_thread([this, applet = std::move(applet)] { RunApplet(applet); }) {}
 #endif
@@ -133,7 +133,9 @@ public:
 		m_wake.notify_one();
 		m_thread.join();
 	}
-	bool Available() const { return m_ready && !m_busy; }
+	bool Cancelled() const { return m_live && m_ticket.Cancelled(); }
+	bool Retired() const { return Cancelled() && m_exited; }
+	bool Available() const { return m_ready && !m_busy && !Cancelled(); }
 	void Push(const Frame& frame, const uint8* rgba)
 	{
 		if(frame.physical&&m_live){
@@ -187,14 +189,22 @@ private:
 		if (!progress) throw std::runtime_error("Cannot open live progress log");
 		progress << "received,wall_us\n" << std::flush;
 #ifdef CEMUX_PRIVATE_DRC_BIDI
-		const auto* bidi = _wgetenv(L"CEMUX_OFFLINE_DRC_BIDI");
-		const auto* faults = _wgetenv(L"CEMUX_OFFLINE_DRC_FAULTS");
-		const auto enabled = [](const wchar_t* p) { return p && p[0] == L'1' && p[1] == L'\0'; };
+		if (Cancelled()) return;
+		const auto enabled = [](const wchar_t* key) {
+			wchar_t* p{}; size_t n{};
+			_wdupenv_s(&p, &n, key);
+			const bool result = p && n == 2 && p[0] == L'1';
+			std::free(p);
+			return result;
+		};
+		const bool bidi = enabled(L"CEMUX_OFFLINE_DRC_BIDI");
+		const bool faults = enabled(L"CEMUX_OFFLINE_DRC_FAULTS");
 		std::filesystem::path lan;
 #ifdef CEMUX_PRIVATE_DRC_ALLY
 		if (_wgetenv(L"CEMUX_ALLY_BIND")) lan = dir;
 #endif
-		gamepad::LiveDrcPreview preview(limit, true, enabled(bidi), enabled(faults), lan);
+		if (Cancelled()) return;
+		gamepad::LiveDrcPreview preview(limit, true, bidi, faults, lan);
 #elif defined(CEMUX_PRIVATE_DRC_LIVE_AUDIO)
 		gamepad::LiveDrcPreview preview(limit, true);
 #else
@@ -206,6 +216,9 @@ private:
 		unsigned published = 0;
 		for (;;)
 		{
+			// Unwind the preview on this worker. Its input/audio leases and
+			// listener close here, never on wx or the GPU submission thread.
+			if (Cancelled()) return;
 			const bool finished = preview.Done();
 			if (const auto received = preview.Received(); received != published)
 			{
@@ -343,6 +356,8 @@ private:
 	std::atomic_bool m_ready{}, m_busy{};
 	bool m_stop{};
 	const bool m_live{};
+	const LiveTicket m_ticket{};
+	std::atomic_bool m_exited{};
 	bool m_priority{};
 	doubleshot::capture::LatestRgba<Frame> m_physical{kMaxBytes};
 #ifdef CEMUX_PRIVATE_CAFEPAD_HOME
@@ -417,13 +432,20 @@ bool AllocateStaging(VulkanRenderer& renderer)
 void Poll()
 {
 	if (!s_readback)
+	{
+		if (s_recorder && s_recorder->Retired())
+		{
+			s_recorder.reset();
+			s_attempted = false;
+		}
 		return;
+	}
 	if (!s_readback->IsFinished())
 		VulkanRenderer::GetInstance()->ProcessFinishedCommandBuffers();
 	if (!s_readback->IsFinished())
 		return;
 	if(s_frame.physical){s_captureMetrics.Note("ready",s_frame.timeUs);CaptureMetrics::Max(s_captureMetrics.readbackAgeMax,std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count()-s_frame.timeUs);}
-	s_recorder->Push(s_frame, s_readback->GetData());
+	if (s_recorder && !s_recorder->Cancelled()) s_recorder->Push(s_frame, s_readback->GetData());
 	s_readback.reset();
 }
 
@@ -503,7 +525,7 @@ void Observe(LatteTextureView* view, bool osScreen)
 	// Poll hands a completed staging buffer to the conversion thread. Start the
 	// next GPU transfer immediately; waiting for conversion here skips another
 	// scanout and turns a 60-Hz source into roughly 30-Hz capture.
-	if (!s_recorder || s_readback || !captureDue)
+	if (!s_recorder || s_recorder->Cancelled() || s_readback || !captureDue)
 		return;
 	auto* texture = static_cast<LatteTextureVk*>(view->baseTexture);
 	if (texture->isDepth ||

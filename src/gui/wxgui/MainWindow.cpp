@@ -811,10 +811,33 @@ void MainWindow::OnFileMenu(wxCommandEvent& event)
 #ifdef CEMUX_PRIVATE_DOUBLE_SHOT_SETUP
 	else if (menuId == MAINFRAME_MENU_ID_FILE_DOUBLE_SHOT)
 	{
-		if (!CafeSystem::IsTitleRunning())
+		if (!m_game_launched && !CafeSystem::IsTitleRunning())
+		{
 			DoubleShotSetup::Open(this);
-		else if (doubleshot::desktop::Enabled(0))
+			// A physical session may have created this frame hidden. Reuse
+			// the existing canvas and the user's Separate GamePad view choice.
+			if (m_padView && GetWxGUIConfig().pad_open && !coreinit::NativeHomeSession::IsHelperStartup())
+				m_padView->Show(!doubleshot::desktop::Enabled(0));
+			return;
+		}
+		if (m_stop_requested || !m_game_launched) return;
+		const int choice = DoubleShotSetup::ChooseDevice(this, true);
+		if (choice == 101)
+		{
 			DoubleShotSetup::PairGamePad(this);
+			return;
+		}
+		if (choice != 102) return;
+		try
+		{
+			DoubleShotSetup::TurnOff();
+			if (m_padView && GetWxGUIConfig().pad_open && !coreinit::NativeHomeSession::IsHelperStartup())
+				m_padView->ShowWithoutActivating();
+		}
+		catch (const std::exception& error)
+		{
+			wxMessageBox(wxString::FromUTF8(error.what()), _("Double Shot"), wxOK | wxICON_WARNING, this);
+		}
 	}
 #endif
 }
@@ -2610,7 +2633,7 @@ void MainWindow::RecreateMenu()
 #ifdef CEMUX_PRIVATE_DOUBLE_SHOT_SETUP
 	auto* doubleShotMenu = new wxMenu();
 	doubleShotMenu->Append(MAINFRAME_MENU_ID_FILE_DOUBLE_SHOT, _("Set up/Pair..."))
-		->Enable(!m_stop_requested && ((!m_game_launched && !CafeSystem::IsTitleRunning()) || doubleshot::desktop::Enabled(0)));
+		->Enable(!m_stop_requested && ((!m_game_launched && !CafeSystem::IsTitleRunning()) || doubleshot::desktop::CemuSession.load() != DoubleShotSetup::CemuDevice::Off));
 	m_fileMenu->AppendSubMenu(doubleShotMenu, _("Double Shot"));
 #endif
 	m_fileMenu->AppendSeparator();
