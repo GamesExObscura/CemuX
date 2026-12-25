@@ -22,6 +22,7 @@
 #include <queue>
 #include <algorithm>
 #include <tuple>
+#include "MotionPlusRecovery.h"
 
 WiimoteControllerProvider::WiimoteControllerProvider()
 	: m_running(true)
@@ -407,6 +408,7 @@ void WiimoteControllerProvider::reader_thread()
 	const bool traceNunchuk=std::getenv("CEMU_WIIMOTE_NUNCHUK_TRACE")!=nullptr;
 	struct NunchukTrace { WiimoteLifecycle::Clock::time_point next{}; bool held=false; };
 	std::unordered_map<size_t,NunchukTrace> nunchukTrace;
+	std::unordered_map<size_t, WiimoteLifecycle::MotionPlusRecovery> mplsRecovery;
 	SetThreadName("Wiimote-reader");
 	std::chrono::steady_clock::time_point lastCheck = {};
 	while (m_running.load(std::memory_order_relaxed))
@@ -477,7 +479,10 @@ void WiimoteControllerProvider::reader_thread()
 			WiimoteState new_state = wiimote.state;
 			read_lock.unlock();
 			if (new_state.last_report == WiimoteLifecycle::Clock::time_point{})
+			{
+				mplsRecovery.erase(index);
 				cemuLog_log(LogType::InputAPI, "Wiimote[{}] connected: valid input report", index);
+			}
 			new_state.last_report = now;
 
 			bool update_report = false;
@@ -528,7 +533,13 @@ void WiimoteControllerProvider::reader_thread()
 					if(!new_state.m_calibrated)
 						calibrate(index);
 
-					if(!new_state.m_motion_plus)
+					// A bridge can deliver buttons and the extension ID but lose the
+					// activation command. Re-read A6 before retrying any mode writes.
+					const bool retryMpls = mplsRecovery[index].Poll(now, new_state.m_motion_plus.has_value(),
+						new_state.m_motion_plus_active, new_state.mpls_settle_until);
+					if (retryMpls)
+						cemuLog_log(LogType::Force, "Wiimote[{}] MotionPlus identified but no gyro reports, rechecking activation", index);
+					if (!new_state.m_motion_plus || retryMpls)
 						detect_motion_plus(index);
 
 					if (HAS_FLAG(new_state.flags, kExtensionConnected))

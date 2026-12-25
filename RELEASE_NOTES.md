@@ -1,3 +1,7 @@
+# CemuX v1.3.3 (Windows x64)
+
+- Fixed a MotionPlus startup issue that could leave Wii Sports Club repeatedly asking you to pair an already connected Wii Remote Plus. CemuX now retries activation automatically if the gyroscope doesn’t start.
+
 # CemuX v1.3.2 (Windows x64)
 
 - Fixed Double Shot sending the TV and GamePad screens to a GamePad that was not connected, which made the game unusable. Double Shot now starts **off**.
